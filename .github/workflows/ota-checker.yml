@@ -1075,6 +1075,57 @@ jobs:
             exit 1
           fi
 
+          # Expand Slot A ext4 partitions (product, system_ext, system) for GApps/sideload headroom
+          MARGIN=$((16 * 1024 * 1024))
+          FREE_A=$((GROUP_A_SIZE - SLOT_A_USED - MARGIN))
+          if [ "$FREE_A" -gt 0 ]; then
+            declare -A WANT_EXTRA=(
+              [product]=$((600 * 1024 * 1024))
+              [system_ext]=$((220 * 1024 * 1024))
+              [system]=$((100 * 1024 * 1024))
+            )
+            TOTAL_WANT=0
+            for p in product system_ext system; do
+              img="${PART_IMG[$p]:-}"
+              if [ -n "$img" ] && file -b "$img" | grep -qi 'ext[234]'; then
+                TOTAL_WANT=$((TOTAL_WANT + WANT_EXTRA[$p]))
+              else
+                WANT_EXTRA[$p]=0
+              fi
+            done
+            if [ "$TOTAL_WANT" -gt 0 ]; then
+              for p in product system_ext system; do
+                want="${WANT_EXTRA[$p]}"
+                [ "$want" -gt 0 ] || continue
+                img="${PART_IMG[$p]}"
+                if [ "$FREE_A" -ge "$TOTAL_WANT" ]; then
+                  extra="$want"
+                else
+                  extra=$(( (want * FREE_A / TOTAL_WANT / 4096) * 4096 ))
+                fi
+                [ "$extra" -ge 4096 ] || continue
+                cur_sz="${PART_SIZE[$p]}"
+                new_sz=$(align_up_4k $((cur_sz + extra)))
+                echo "Expanding ext4 ${p}_a: ${cur_sz} -> ${new_sz} (+$(( (new_sz - cur_sz) / 1048576 )) MiB)"
+                e2fsck -E unshare_blocks -fy "$img" || true
+                e2fsck -fy "$img" || true
+                truncate -s "$new_sz" "$img"
+                resize2fs "$img"
+                e2fsck -fy "$img" || true
+                PART_SIZE[$p]=$(stat -c%s "$img")
+              done
+              SLOT_A_USED=0
+              for p in odm_dlkm product system system_dlkm system_ext vendor vendor_dlkm; do
+                [ -n "${PART_IMG[$p]:-}" ] && SLOT_A_USED=$((SLOT_A_USED + $(align_up_4k "${PART_SIZE[$p]}")))
+              done
+              echo "SLOT_A_USED after ext4 headroom expansion=$SLOT_A_USED (GROUP_A_SIZE=$GROUP_A_SIZE)"
+              if [ "$SLOT_A_USED" -gt "$GROUP_A_SIZE" ]; then
+                echo "FATAL: Expanded Slot A partitions exceed GROUP_A_SIZE"
+                exit 1
+              fi
+            fi
+          fi
+
           ARGS="--group mtk_dynamic_partitions_a:${GROUP_A_SIZE} --group mtk_dynamic_partitions_b:${GROUP_B_SIZE}"
           for p in odm_dlkm product system system_dlkm system_ext vendor vendor_dlkm; do
             img="${PART_IMG[$p]:-}"
@@ -1120,6 +1171,533 @@ jobs:
           rm -f platform-tools-windows.zip
           echo "platform-tools contents:"
           ls -lh platform-tools/ | head -n 30
+
+      - name: Patch VollaOS recovery (enable unverified sideload & Switch to another slot)
+        if: steps.check.outputs.new_update == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends lz4 cpio
+
+          rm -rf /tmp/mkbootimg /tmp/vb_work
+          git clone --depth 1 https://github.com/LineageOS/android_system_tools_mkbootimg.git /tmp/mkbootimg
+
+          VB_IMG=""
+          for cand in extracted/vendor_boot.img extracted/vendor_boot_a.img; do
+            [ -f "$cand" ] && { VB_IMG="$cand"; break; }
+          done
+          [ -n "$VB_IMG" ] || { echo "FATAL: vendor_boot.img not found in extracted/"; exit 1; }
+
+          mkdir -p /tmp/vb_work/out /tmp/vb_work/rd
+          python3 /tmp/mkbootimg/unpack_bootimg.py \
+            --boot_img "$VB_IMG" \
+            --out /tmp/vb_work/out \
+            --format=mkbootimg -0 > /tmp/vb_work/args.bin
+
+          FOUND_RD=""
+          FOUND_MAGIC=""
+          for f in /tmp/vb_work/out/vendor_ramdisk*; do
+            [ -f "$f" ] || continue
+            sudo rm -rf /tmp/vb_work/rd/*
+            magic=$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read(4).hex())' "$f")
+            case "$magic" in
+              02214c18|04224d18) lz4 -d "$f" -c | sudo cpio -idm --no-absolute-filenames -D /tmp/vb_work/rd 2>/dev/null ;;
+              1f8b*)             gzip -dc "$f"  | sudo cpio -idm --no-absolute-filenames -D /tmp/vb_work/rd 2>/dev/null ;;
+              30373037)          sudo cpio -idm --no-absolute-filenames -D /tmp/vb_work/rd < "$f" 2>/dev/null ;;
+              *)                 continue ;;
+            esac
+            if [ -f /tmp/vb_work/rd/system/bin/recovery ]; then
+              FOUND_RD="$f"
+              FOUND_MAGIC="$magic"
+              break
+            fi
+          done
+          [ -n "$FOUND_RD" ] || { echo "FATAL: recovery binary not found in vendor_boot ramdisks"; exit 1; }
+          echo "Found VollaOS recovery ramdisk: $FOUND_RD (magic=$FOUND_MAGIC)"
+
+          # 1) Enable unverified sideload ("Install anyway?") & ADB in recovery props
+          sudo find /tmp/vb_work/rd -type f -regextype posix-extended -regex '.*(\.prop|/prop\.default)$' -exec sed -i \
+            -e 's/^ro\.debuggable=.*/ro.debuggable=1/' \
+            -e 's/^ro\.adb\.secure=.*/ro.adb.secure=0/' \
+            -e 's/^ro\.secure=.*/ro.secure=0/' \
+            -e 's/^ro\.build\.type=.*/ro.build.type=userdebug/' \
+            {} +
+          echo "Patched recovery props:"
+          sudo find /tmp/vb_work/rd -type f -regextype posix-extended -regex '.*(\.prop|/prop\.default)$' \
+            -exec grep -HnE '^ro\.(debuggable|build\.type|adb\.secure|secure)=' {} + || true
+
+          # 2) Patch librecovery_ui.so: "Reboot to recovery" -> "Switch to another slot"
+          LIBUI="/tmp/vb_work/rd/system/lib64/librecovery_ui.so"
+          [ -f "$LIBUI" ] || { echo "FATAL: $LIBUI not found"; exit 1; }
+          cp -f "$LIBUI" /tmp/vb_work/librecovery_ui.so.orig
+
+          cat << 'CEOF' > /tmp/vb_work/switch_slot_rec.c
+          #define _GNU_SOURCE
+          #include <fcntl.h>
+          #include <stdint.h>
+          #include <string.h>
+          #include <unistd.h>
+
+          #define BOOT_CTRL_OFFSET 2048
+          #define BOOT_CTRL_SIZE   32
+          #define BOOT_CTRL_MAGIC  0x42414342U
+
+          static uint32_t crc32_le(const uint8_t *buf, size_t len) {
+              uint32_t crc = 0xffffffffU;
+              for (size_t i = 0; i < len; i++) {
+                  crc ^= buf[i];
+                  for (int j = 0; j < 8; j++) {
+                      crc = (crc >> 1) ^ (0xedb88320U & -(crc & 1U));
+                  }
+              }
+              return ~crc;
+          }
+
+          static uint32_t read_le32(const uint8_t *p) {
+              return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                     ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+          }
+
+          static void write_le32(uint8_t *p, uint32_t v) {
+              p[0] = (uint8_t)(v & 0xffU);
+              p[1] = (uint8_t)((v >> 8) & 0xffU);
+              p[2] = (uint8_t)((v >> 16) & 0xffU);
+              p[3] = (uint8_t)((v >> 24) & 0xffU);
+          }
+
+          int main(void) {
+              const char *paths[] = {
+                  "/dev/block/by-name/para",
+                  "/dev/block/by-name/misc",
+                  "/dev/disk/by-partlabel/para",
+                  "/dev/disk/by-partlabel/misc",
+                  NULL
+              };
+              uint8_t buf[BOOT_CTRL_SIZE];
+
+              for (int i = 0; paths[i] != NULL; i++) {
+                  int fd = open(paths[i], O_RDWR | O_SYNC);
+                  if (fd < 0) continue;
+
+                  if (pread(fd, buf, BOOT_CTRL_SIZE, BOOT_CTRL_OFFSET) == BOOT_CTRL_SIZE &&
+                      read_le32(buf + 4) == BOOT_CTRL_MAGIC &&
+                      buf[8] == 1 &&
+                      (buf[9] & 7U) >= 2 &&
+                      read_le32(buf + 28) == crc32_le(buf, 28)) {
+
+                      uint8_t p0 = buf[12] & 0x0fU;
+                      uint8_t p1 = buf[14] & 0x0fU;
+                      int target = (p1 > p0 || (p1 == p0 && buf[1] == 'b')) ? 0 : 1;
+                      int other = 1 - target;
+
+                      memcpy(buf, target == 0 ? "_a\0\0" : "_b\0\0", 4);
+                      buf[12 + target * 2] = 0xffU;
+                      buf[12 + target * 2 + 1] = 0x00U;
+                      buf[12 + other * 2] = 0xfeU;
+                      buf[12 + other * 2 + 1] = 0x00U;
+                      write_le32(buf + 28, crc32_le(buf, 28));
+
+                      ssize_t w = pwrite(fd, buf, BOOT_CTRL_SIZE, BOOT_CTRL_OFFSET);
+                      fsync(fd);
+                      close(fd);
+                      if (w == BOOT_CTRL_SIZE) {
+                          sync();
+                          return 0;
+                      }
+                      return 1;
+                  }
+                  close(fd);
+              }
+              return 1;
+          }
+          CEOF
+          aarch64-linux-gnu-gcc -Os -static -s -o /tmp/vb_work/switch-slot-rec /tmp/vb_work/switch_slot_rec.c
+
+          python3 - << 'PYEOF'
+          import re
+          import struct
+          import subprocess
+          from pathlib import Path
+
+          work = Path("/tmp/vb_work")
+          orig = work / "librecovery_ui.so.orig"
+          data = bytearray(orig.read_bytes())
+
+          def b_insn(src, dst):
+              delta = dst - src
+              assert delta % 4 == 0, f"Unaligned branch {hex(src)} -> {hex(dst)}"
+              return 0x14000000 | ((delta >> 2) & 0x03ffffff)
+
+          e_phoff = struct.unpack_from("<Q", data, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          loads = []
+          exec_idx = None
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              pt, pf, po, pv, pp, pfs, pms, pa = struct.unpack_from("<IIQQQQQQ", data, off)
+              if pt == 1:
+                  loads.append((off, pf, po, pv, pfs, pms))
+                  if pf & 1:
+                      exec_idx = len(loads) - 1
+          assert exec_idx is not None, "Executable PT_LOAD not found"
+          ph_off, _, ex_po, ex_pv, ex_pfs, ex_pms = loads[exec_idx]
+
+          def off2va(o):
+              for _, _, po, pv, pfs, _ in loads:
+                  if po <= o < po + pfs:
+                      return o - po + pv
+              raise SystemExit(f"FATAL: offset {hex(o)} not in any PT_LOAD")
+
+          def va2off(v):
+              for _, _, po, pv, pfs, _ in loads:
+                  if pv <= v < pv + pfs:
+                      return v - pv + po
+              raise SystemExit(f"FATAL: va {hex(v)} not in any PT_LOAD")
+
+          cave_va = (ex_pv + ex_pfs + 3) & ~3
+          cave_end = (ex_pv + ex_pfs + 0xfff) & ~0xfff
+          cave_size = cave_end - cave_va
+          cave_off = ex_po + (cave_va - ex_pv)
+          print(f"Code cave: va={hex(cave_va)} size={cave_size} bytes")
+
+          sym_out = subprocess.check_output(["readelf", "-Ws", str(orig)], text=True)
+          m = re.search(r"([0-9a-fA-F]+)\s+(\d+)\s+FUNC\s+.*_ZN6Device14InvokeMenuItemEm(?:@@\S+)?$", sym_out, re.M)
+          assert m, "Device::InvokeMenuItem symbol not found"
+          inv_va, inv_sz = int(m.group(1), 16), int(m.group(2))
+          inv_off = va2off(inv_va)
+          inv_tail_va = None
+          for d_off in range(0, inv_sz, 4):
+              if struct.unpack_from("<I", data, inv_off + d_off)[0] == 0x2a1303e0:  # mov w0, w19
+                  inv_tail_va = inv_va + d_off
+          assert inv_tail_va is not None, "mov w0, w19 not found in Device::InvokeMenuItem"
+          inv_ret_va = inv_tail_va + 4
+          print(f"InvokeMenuItem tail={hex(inv_tail_va)} ret={hex(inv_ret_va)}")
+
+          str_off = data.find(b"Reboot to recovery\x00")
+          assert str_off != -1, "'Reboot to recovery' string not found"
+          str_va = off2va(str_off)
+
+          ref_va = None
+          pages = {}
+          for off in range(ex_po, ex_po + ex_pfs - 4, 4):
+              va = off - ex_po + ex_pv
+              insn = struct.unpack_from("<I", data, off)[0]
+              if (insn & 0x9f000000) == 0x10000000:
+                  imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3)
+                  if imm & (1 << 20): imm -= (1 << 21)
+                  if va + imm == str_va:
+                      ref_va = va; break
+              elif (insn & 0x9f000000) == 0x90000000:
+                  imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3)
+                  if imm & (1 << 20): imm -= (1 << 21)
+                  pages[insn & 31] = ((va & ~0xfff) + (imm << 12), va)
+              elif (insn & 0xffc00000) == 0x91000000:
+                  rn = (insn >> 5) & 31
+                  if rn in pages and va - pages[rn][1] <= 32:
+                      if pages[rn][0] + ((insn >> 10) & 0xfff) == str_va:
+                          ref_va = va; break
+          assert ref_va is not None, "Reference to 'Reboot to recovery' not found"
+
+          # Find mov wReg, #0x7972 ("ry") and stack offset S from stur q0, [sp, #S]
+          ry_va = None
+          ry_reg = None
+          sso_s = None
+          q_loaded = False
+          for scan_va in range(ref_va, ref_va + 0x120, 4):
+              insn = struct.unpack_from("<I", data, va2off(scan_va))[0]
+              if (insn & 0xffffffe0) == 0x528f2e40 and ry_va is None:
+                  ry_va = scan_va
+                  ry_reg = insn & 0x1f
+              if (insn & 0xfffffc1f) == 0x3dc00000:  # ldr q0, [xN]
+                  q_loaded = True
+              if q_loaded and sso_s is None and (insn & 0xffe00fff) == 0x3c8003e0:  # stur q0, [sp, #imm9]
+                  imm9 = (insn >> 12) & 0x1ff
+                  if imm9 & 0x100: imm9 -= 0x200
+                  if 32 <= imm9 <= 220:
+                      sso_s = imm9
+          assert ry_va is not None and sso_s is not None, f"SSO pattern not found (ry={ry_va}, s={sso_s})"
+
+          # Find strb wzr, [sp, #(S+18)] or sturh wReg, [sp, #(S+16)] to hook fix_str
+          fix_va = None
+          fix_mode = None
+          target_strb = 0x390003ff | (((sso_s + 18) & 0xfff) << 10)
+          target_sturh = 0x780003e0 | (((sso_s + 16) & 0x1ff) << 12) | ry_reg
+          for scan_va in range(ref_va, ref_va + 0x1c0, 4):
+              insn = struct.unpack_from("<I", data, va2off(scan_va))[0]
+              if insn == target_strb:
+                  fix_va = scan_va
+                  fix_mode = "strb"
+                  break
+              if insn == target_sturh:
+                  fix_va = scan_va
+                  fix_mode = "sturh"
+          assert fix_va is not None, "fix_str hook site not found"
+          fix_ret_va = fix_va + 4
+          print(f"SSO S={sso_s} ry_va={hex(ry_va)} (w{ry_reg}) fix_va={hex(fix_va)} ({fix_mode})")
+
+          if fix_mode == "strb":
+              fix_asm = f"""
+          .global fix_str
+          fix_str:
+              mov     w16, #0x2c
+              strb    w16, [sp, #{sso_s - 1}]
+              mov     w16, #0x6c73
+              movk    w16, #0x746f, lsl #16
+              stur    w16, [sp, #{sso_s + 18}]
+              strb    wzr, [sp, #{sso_s + 22}]
+              b       fix_ret
+          """
+          else:
+              fix_asm = f"""
+          .global fix_str
+          fix_str:
+              sturh   w{ry_reg}, [sp, #{sso_s + 16}]
+              mov     w16, #0x2c
+              strb    w16, [sp, #{sso_s - 1}]
+              mov     w16, #0x6c73
+              movk    w16, #0x746f, lsl #16
+              stur    w16, [sp, #{sso_s + 18}]
+              b       fix_ret
+          """
+
+          use_inline = cave_size >= 440
+          if use_inline:
+              switch_asm = """
+          .Lswitch:
+              sub     sp, sp, #32
+              adr     x12, .Lpath_para
+              mov     w13, #2
+
+          .Lloop:
+              mov     x0, #-100
+              mov     x1, x12
+              mov     w2, #0x1002
+              mov     w8, #56
+              svc     #0
+              tbnz    x0, #63, .Lnext
+              mov     x14, x0
+
+              mov     w8, #67
+              bl      .Lrw
+              cmp     x0, #32
+              b.ne    .Lclose_next
+
+              ldr     w0, [sp, #4]
+              mov     w1, #0x4342
+              movk    w1, #0x4241, lsl #16
+              cmp     w0, w1
+              b.ne    .Lclose_next
+
+              bl      .Lcrc32
+              ldr     w1, [sp, #28]
+              cmp     w0, w1
+              b.ne    .Lclose_next
+
+              ldrb    w0, [sp, #12]
+              and     w0, w0, #0xf
+              ldrb    w1, [sp, #14]
+              and     w1, w1, #0xf
+              cmp     w1, w0
+              mov     w0, #0x625f
+              mov     w1, #0x00fe
+              movk    w1, #0x00ff, lsl #16
+              b.lt    .Lwrite
+              b.gt    .Ltarg0
+              ldrb    w2, [sp, #1]
+              cmp     w2, #'b'
+              b.ne    .Lwrite
+
+          .Ltarg0:
+              sub     w0, w0, #0x100
+              ror     w1, w1, #16
+
+          .Lwrite:
+              str     w0, [sp, #0]
+              str     w1, [sp, #12]
+              bl      .Lcrc32
+              str     w0, [sp, #28]
+
+              mov     w8, #68
+              bl      .Lrw
+              mov     x15, x0
+
+              mov     x0, x14
+              mov     w8, #57
+              svc     #0
+
+              cmp     x15, #32
+              b.ne    .Lfail
+
+              mov     w8, #81
+              svc     #0
+              mov     w0, #0x12
+              b       .Ldone
+
+          .Lclose_next:
+              mov     x0, x14
+              mov     w8, #57
+              svc     #0
+
+          .Lnext:
+              add     x12, x12, #24
+              subs    w13, w13, #1
+              b.ne    .Lloop
+
+          .Lfail:
+              mov     w0, #0
+          .Ldone:
+              add     sp, sp, #32
+              b       invoke_ret
+
+          .Lrw:
+              mov     x0, x14
+              mov     x1, sp
+              mov     w2, #32
+              mov     w3, #2048
+              svc     #0
+              ret
+
+          .Lcrc32:
+              mvn     w0, wzr
+              mov     x6, sp
+              mov     w2, #28
+              mov     w4, #0x8320
+              movk    w4, #0xedb8, lsl #16
+          .Lcrc_byte:
+              ldrb    w1, [x6], #1
+              eor     w0, w0, w1
+              mov     w3, #8
+          .Lcrc_bit:
+              and     w5, w0, #1
+              neg     w5, w5
+              and     w5, w5, w4
+              eor     w0, w5, w0, lsr #1
+              subs    w3, w3, #1
+              b.ne    .Lcrc_bit
+              subs    w2, w2, #1
+              b.ne    .Lcrc_byte
+              mvn     w0, w0
+              ret
+
+          .Lpath_para:
+              .asciz  "/dev/block/by-name/para"
+          .Lpath_misc:
+              .asciz  "/dev/block/by-name/misc"
+          """
+          else:
+              assert cave_size >= 192, f"Code cave too small ({cave_size} bytes)"
+              switch_asm = """
+          .Lswitch:
+              mov     x0, #17
+              mov     x1, #0
+              mov     x2, #0
+              mov     x3, #0
+              mov     x4, #0
+              mov     w8, #220
+              svc     #0
+              cbnz    x0, .Lparent
+
+              sub     sp, sp, #16
+              adr     x0, .Lbin
+              stp     x0, xzr, [sp]
+              mov     x1, sp
+              add     x2, sp, #8
+              mov     w8, #221
+              svc     #0
+              mov     w0, #127
+              mov     w8, #94
+              svc     #0
+
+          .Lparent:
+              tbnz    x0, #63, .Lfail
+              sub     sp, sp, #16
+              mov     x1, sp
+              mov     w2, #0
+              mov     w3, #0
+              mov     w8, #260
+              svc     #0
+              ldr     w1, [sp]
+              add     sp, sp, #16
+              cbnz    w1, .Lfail
+              mov     w0, #0x12
+              b       invoke_ret
+
+          .Lfail:
+              mov     w0, #0
+              b       invoke_ret
+
+          .Lbin:
+              .asciz  "/system/bin/switch-slot-rec"
+          """
+
+          hook_s = f"""
+          .section .text.entry, "ax"
+          .global hook_entry
+          hook_entry:
+              cmp     w19, #0x12
+              b.eq    .Lswitch
+              mov     w0, w19
+              b       invoke_ret
+          {fix_asm}
+          {switch_asm}
+          """
+          (work / "hook.S").write_text(hook_s)
+          (work / "hook.ld").write_text(f"""
+          SECTIONS {{
+            . = {hex(cave_va)};
+            .text : {{ *(.text.entry) }}
+            ASSERT(. <= {hex(cave_end)}, "Hook exceeds code cave!")
+            /DISCARD/ : {{ *(.comment*) *(.note*) *(.eh_frame*) *(.ARM*) *(.gnu*) }}
+          }}
+          """)
+
+          subprocess.run(["aarch64-linux-gnu-as", str(work / "hook.S"), "-o", str(work / "hook.o")], check=True)
+          subprocess.run([
+              "aarch64-linux-gnu-ld", "-T", str(work / "hook.ld"), "-z", "max-page-size=0x1000",
+              f"--defsym=invoke_ret={hex(inv_ret_va)}",
+              f"--defsym=fix_ret={hex(fix_ret_va)}",
+              "--no-undefined", "-o", str(work / "hook.elf"), str(work / "hook.o")
+          ], check=True)
+          subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", "-j", ".text",
+                          str(work / "hook.elf"), str(work / "hook.bin")], check=True)
+
+          nm_out = subprocess.check_output(["aarch64-linux-gnu-nm", str(work / "hook.elf")], text=True)
+          fix_str_va = int(re.search(r"([0-9a-fA-F]+)\s+T\s+fix_str$", nm_out, re.M).group(1), 16)
+          hook = (work / "hook.bin").read_bytes()
+          print(f"VollaOS hook size: {len(hook)} / {cave_size} bytes (inline={use_inline}, fix_str={hex(fix_str_va)})")
+
+          assert data[cave_off:cave_off + len(hook)] == b"\x00" * len(hook), "Code cave is not zero-filled"
+          data[str_off:str_off + 19] = b"Switch to anothe\x00\x00\x00"
+          struct.pack_into("<I", data, va2off(ry_va), 0x52840e40 | ry_reg)  # mov wReg, #0x2072 ("r ")
+          struct.pack_into("<I", data, va2off(fix_va), b_insn(fix_va, fix_str_va))
+          struct.pack_into("<I", data, va2off(inv_tail_va), b_insn(inv_tail_va, cave_va))
+          data[cave_off:cave_off + len(hook)] = hook
+
+          new_filesz = cave_end - ex_pv
+          struct.pack_into("<QQ", data, ph_off + 32, new_filesz, max(ex_pms, new_filesz))
+
+          (work / "librecovery_ui.so.patched").write_bytes(data)
+          print("Successfully patched VollaOS librecovery_ui.so")
+          PYEOF
+
+          sudo install -m 0755 -o 0 -g 0 /tmp/vb_work/switch-slot-rec /tmp/vb_work/rd/system/bin/switch-slot-rec
+          sudo install -m 0644 -o 0 -g 0 /tmp/vb_work/librecovery_ui.so.patched "$LIBUI"
+
+          (cd /tmp/vb_work/rd && sudo find . | LC_ALL=C sort | sudo cpio -H newc -o --quiet) > /tmp/vb_work/rd_new.cpio
+          case "$FOUND_MAGIC" in
+            02214c18) lz4 -f -l -12 --favor-decSpeed /tmp/vb_work/rd_new.cpio "$FOUND_RD" ;;
+            04224d18) lz4 -f -12 /tmp/vb_work/rd_new.cpio "$FOUND_RD" ;;
+            1f8b*)    gzip -9c /tmp/vb_work/rd_new.cpio > "$FOUND_RD" ;;
+            30373037) cp -f /tmp/vb_work/rd_new.cpio "$FOUND_RD" ;;
+            *)        echo "FATAL: unsupported ramdisk magic $FOUND_MAGIC"; exit 1 ;;
+          esac
+
+          xargs -0 -a /tmp/vb_work/args.bin \
+            python3 /tmp/mkbootimg/mkbootimg.py \
+            --vendor_boot "${VB_IMG}.patched"
+          mv -f "${VB_IMG}.patched" "$VB_IMG"
+          sudo rm -rf /tmp/vb_work /tmp/mkbootimg
+          ls -lh "$VB_IMG"
 
       - name: Prepare main VollaOS flash package
         if: steps.check.outputs.new_update == 'true'
@@ -1635,7 +2213,9 @@ jobs:
             file \
             zip \
             unzip \
-            p7zip-full
+            p7zip-full \
+            lz4 \
+            cpio
 
       - name: Build dual-boot slot switcher binary (ARM64)
         if: steps.check_ut.outputs.new_update == 'true'
@@ -2023,6 +2603,407 @@ jobs:
           verify_cmd = p.read_bytes()[28:2076].split(b"\x00", 1)[0].decode("ascii")
           print("Patched  vendor_cmdline:", verify_cmd)
           PYEOF
+
+          echo "Patching Ubuntu Touch recovery ('Switch to another slot') in vendor_boot_ut.img..."
+          rm -rf /tmp/mkbootimg /tmp/ut_vb_work
+          git clone --depth 1 https://github.com/LineageOS/android_system_tools_mkbootimg.git /tmp/mkbootimg
+          mkdir -p /tmp/ut_vb_work/out /tmp/ut_vb_work/rd /tmp/ut_vb_work/rec_rd
+
+          python3 /tmp/mkbootimg/unpack_bootimg.py \
+            --boot_img ut_dualboot_package/OS/vendor_boot_ut.img \
+            --out /tmp/ut_vb_work/out \
+            --format=mkbootimg -0 > /tmp/ut_vb_work/args.bin
+
+          UT_RD=""
+          UT_MAGIC=""
+          UT_NESTED="false"
+          for f in /tmp/ut_vb_work/out/vendor_ramdisk*; do
+            [ -f "$f" ] || continue
+            sudo rm -rf /tmp/ut_vb_work/rd/*
+            magic=$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read(4).hex())' "$f")
+            case "$magic" in
+              02214c18|04224d18) lz4 -d "$f" -c | sudo cpio -idm --no-absolute-filenames -D /tmp/ut_vb_work/rd 2>/dev/null ;;
+              1f8b*)             gzip -dc "$f"  | sudo cpio -idm --no-absolute-filenames -D /tmp/ut_vb_work/rd 2>/dev/null ;;
+              30373037)          sudo cpio -idm --no-absolute-filenames -D /tmp/ut_vb_work/rd < "$f" 2>/dev/null ;;
+              *)                 continue ;;
+            esac
+            if [ -f /tmp/ut_vb_work/rd/ramdisk-recovery.img ]; then
+              UT_RD="$f"
+              UT_MAGIC="$magic"
+              UT_NESTED="true"
+              break
+            elif [ -f /tmp/ut_vb_work/rd/system/lib64/librecovery_ui.so ]; then
+              UT_RD="$f"
+              UT_MAGIC="$magic"
+              UT_NESTED="false"
+              break
+            fi
+          done
+          [ -n "$UT_RD" ] || { echo "FATAL: Ubuntu Touch recovery ramdisk not found in vendor_boot_ut.img"; exit 1; }
+          echo "Found UT recovery ramdisk: $UT_RD (magic=$UT_MAGIC, nested=$UT_NESTED)"
+
+          if [ "$UT_NESTED" = "true" ]; then
+            REC_DIR="/tmp/ut_vb_work/rec_rd"
+            NESTED_MAGIC=$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read(4).hex())' /tmp/ut_vb_work/rd/ramdisk-recovery.img)
+            case "$NESTED_MAGIC" in
+              02214c18|04224d18) lz4 -d /tmp/ut_vb_work/rd/ramdisk-recovery.img -c | sudo cpio -idm --no-absolute-filenames -D "$REC_DIR" 2>/dev/null ;;
+              1f8b*)             gzip -dc /tmp/ut_vb_work/rd/ramdisk-recovery.img  | sudo cpio -idm --no-absolute-filenames -D "$REC_DIR" 2>/dev/null ;;
+              30373037)          sudo cpio -idm --no-absolute-filenames -D "$REC_DIR" < /tmp/ut_vb_work/rd/ramdisk-recovery.img 2>/dev/null ;;
+              *)                 echo "FATAL: unsupported nested ramdisk-recovery.img magic $NESTED_MAGIC"; exit 1 ;;
+            esac
+          else
+            REC_DIR="/tmp/ut_vb_work/rd"
+          fi
+
+          UT_LIBUI="$REC_DIR/system/lib64/librecovery_ui.so"
+          [ -f "$UT_LIBUI" ] || { echo "FATAL: $UT_LIBUI not found"; exit 1; }
+          cp -f "$UT_LIBUI" /tmp/ut_vb_work/librecovery_ui.so.orig
+
+          cat << 'CEOF' > /tmp/ut_vb_work/switch_slot_rec.c
+          #define _GNU_SOURCE
+          #include <fcntl.h>
+          #include <stdint.h>
+          #include <string.h>
+          #include <unistd.h>
+
+          #define BOOT_CTRL_OFFSET 2048
+          #define BOOT_CTRL_SIZE   32
+          #define BOOT_CTRL_MAGIC  0x42414342U
+
+          static uint32_t crc32_le(const uint8_t *buf, size_t len) {
+              uint32_t crc = 0xffffffffU;
+              for (size_t i = 0; i < len; i++) {
+                  crc ^= buf[i];
+                  for (int j = 0; j < 8; j++) {
+                      crc = (crc >> 1) ^ (0xedb88320U & -(crc & 1U));
+                  }
+              }
+              return ~crc;
+          }
+
+          static uint32_t read_le32(const uint8_t *p) {
+              return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                     ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+          }
+
+          static void write_le32(uint8_t *p, uint32_t v) {
+              p[0] = (uint8_t)(v & 0xffU);
+              p[1] = (uint8_t)((v >> 8) & 0xffU);
+              p[2] = (uint8_t)((v >> 16) & 0xffU);
+              p[3] = (uint8_t)((v >> 24) & 0xffU);
+          }
+
+          int main(void) {
+              const char *paths[] = {
+                  "/dev/block/by-name/para",
+                  "/dev/block/by-name/misc",
+                  "/dev/disk/by-partlabel/para",
+                  "/dev/disk/by-partlabel/misc",
+                  NULL
+              };
+              uint8_t buf[BOOT_CTRL_SIZE];
+
+              for (int i = 0; paths[i] != NULL; i++) {
+                  int fd = open(paths[i], O_RDWR | O_SYNC);
+                  if (fd < 0) continue;
+
+                  if (pread(fd, buf, BOOT_CTRL_SIZE, BOOT_CTRL_OFFSET) == BOOT_CTRL_SIZE &&
+                      read_le32(buf + 4) == BOOT_CTRL_MAGIC &&
+                      buf[8] == 1 &&
+                      (buf[9] & 7U) >= 2 &&
+                      read_le32(buf + 28) == crc32_le(buf, 28)) {
+
+                      uint8_t p0 = buf[12] & 0x0fU;
+                      uint8_t p1 = buf[14] & 0x0fU;
+                      int target = (p1 > p0 || (p1 == p0 && buf[1] == 'b')) ? 0 : 1;
+                      int other = 1 - target;
+
+                      memcpy(buf, target == 0 ? "_a\0\0" : "_b\0\0", 4);
+                      buf[12 + target * 2] = 0xffU;
+                      buf[12 + target * 2 + 1] = 0x00U;
+                      buf[12 + other * 2] = 0xfeU;
+                      buf[12 + other * 2 + 1] = 0x00U;
+                      write_le32(buf + 28, crc32_le(buf, 28));
+
+                      ssize_t w = pwrite(fd, buf, BOOT_CTRL_SIZE, BOOT_CTRL_OFFSET);
+                      fsync(fd);
+                      close(fd);
+                      if (w == BOOT_CTRL_SIZE) {
+                          sync();
+                          return 0;
+                      }
+                      return 1;
+                  }
+                  close(fd);
+              }
+              return 1;
+          }
+          CEOF
+          aarch64-linux-gnu-gcc -Os -static -s -o /tmp/ut_vb_work/switch-slot /tmp/ut_vb_work/switch_slot_rec.c
+
+          python3 - << 'PYEOF'
+          import re
+          import struct
+          import subprocess
+          from pathlib import Path
+
+          work = Path("/tmp/ut_vb_work")
+          orig = work / "librecovery_ui.so.orig"
+          data = bytearray(orig.read_bytes())
+
+          def b_insn(src, dst):
+              delta = dst - src
+              assert delta % 4 == 0, f"Unaligned branch {hex(src)} -> {hex(dst)}"
+              return 0x14000000 | ((delta >> 2) & 0x03ffffff)
+
+          e_phoff = struct.unpack_from("<Q", data, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          loads = []
+          exec_idx = None
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              pt, pf, po, pv, pp, pfs, pms, pa = struct.unpack_from("<IIQQQQQQ", data, off)
+              if pt == 1:
+                  loads.append((off, pf, po, pv, pfs, pms))
+                  if pf & 1:
+                      exec_idx = len(loads) - 1
+          assert exec_idx is not None, "Executable PT_LOAD not found"
+          ph_off, _, ex_po, ex_pv, ex_pfs, ex_pms = loads[exec_idx]
+
+          def off2va(o):
+              for _, _, po, pv, pfs, _ in loads:
+                  if po <= o < po + pfs:
+                      return o - po + pv
+              raise SystemExit(f"FATAL: offset {hex(o)} not in any PT_LOAD")
+
+          def va2off(v):
+              for _, _, po, pv, pfs, _ in loads:
+                  if pv <= v < pv + pfs:
+                      return v - pv + po
+              raise SystemExit(f"FATAL: va {hex(v)} not in any PT_LOAD")
+
+          cave_va = (ex_pv + ex_pfs + 3) & ~3
+          cave_end = (ex_pv + ex_pfs + 0xfff) & ~0xfff
+          cave_size = cave_end - cave_va
+          cave_off = ex_po + (cave_va - ex_pv)
+          assert cave_size >= 192, f"UT code cave too small ({cave_size} bytes)"
+          print(f"UT code cave: va={hex(cave_va)} size={cave_size} bytes")
+
+          sym_out = subprocess.check_output(["readelf", "-Ws", str(orig)], text=True)
+          m = re.search(r"([0-9a-fA-F]+)\s+(\d+)\s+FUNC\s+.*_ZN6Device14InvokeMenuItemEm(?:@@\S+)?$", sym_out, re.M)
+          assert m, "Device::InvokeMenuItem symbol not found"
+          inv_va, inv_sz = int(m.group(1), 16), int(m.group(2))
+          inv_off = va2off(inv_va)
+          inv_tail_va = None
+          for d_off in range(0, inv_sz, 4):
+              if struct.unpack_from("<I", data, inv_off + d_off)[0] == 0x2a1303e0:
+                  inv_tail_va = inv_va + d_off
+          assert inv_tail_va is not None, "mov w0, w19 not found in Device::InvokeMenuItem"
+          inv_ret_va = inv_tail_va + 4
+
+          str_off = data.find(b"Reboot to recovery\x00")
+          assert str_off != -1, "'Reboot to recovery' string not found"
+          str_va = off2va(str_off)
+
+          ref_va = None
+          pages = {}
+          for off in range(ex_po, ex_po + ex_pfs - 4, 4):
+              va = off - ex_po + ex_pv
+              insn = struct.unpack_from("<I", data, off)[0]
+              if (insn & 0x9f000000) == 0x10000000:
+                  imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3)
+                  if imm & (1 << 20): imm -= (1 << 21)
+                  if va + imm == str_va:
+                      ref_va = va; break
+              elif (insn & 0x9f000000) == 0x90000000:
+                  imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3)
+                  if imm & (1 << 20): imm -= (1 << 21)
+                  pages[insn & 31] = ((va & ~0xfff) + (imm << 12), va)
+              elif (insn & 0xffc00000) == 0x91000000:
+                  rn = (insn >> 5) & 31
+                  if rn in pages and va - pages[rn][1] <= 32:
+                      if pages[rn][0] + ((insn >> 10) & 0xfff) == str_va:
+                          ref_va = va; break
+          assert ref_va is not None, "Reference to 'Reboot to recovery' not found"
+
+          ry_va = None
+          ry_reg = None
+          sso_s = None
+          q_loaded = False
+          for scan_va in range(ref_va, ref_va + 0x120, 4):
+              insn = struct.unpack_from("<I", data, va2off(scan_va))[0]
+              if (insn & 0xffffffe0) == 0x528f2e40 and ry_va is None:
+                  ry_va = scan_va
+                  ry_reg = insn & 0x1f
+              if (insn & 0xfffffc1f) == 0x3dc00000:
+                  q_loaded = True
+              if q_loaded and sso_s is None and (insn & 0xffe00fff) == 0x3c8003e0:
+                  imm9 = (insn >> 12) & 0x1ff
+                  if imm9 & 0x100: imm9 -= 0x200
+                  if 32 <= imm9 <= 220:
+                      sso_s = imm9
+          assert ry_va is not None and sso_s is not None, f"UT SSO pattern not found (ry={ry_va}, s={sso_s})"
+
+          fix_va = None
+          fix_mode = None
+          target_strb = 0x390003ff | (((sso_s + 18) & 0xfff) << 10)
+          target_sturh = 0x780003e0 | (((sso_s + 16) & 0x1ff) << 12) | ry_reg
+          for scan_va in range(ref_va, ref_va + 0x1c0, 4):
+              insn = struct.unpack_from("<I", data, va2off(scan_va))[0]
+              if insn == target_strb:
+                  fix_va = scan_va
+                  fix_mode = "strb"
+                  break
+              if insn == target_sturh:
+                  fix_va = scan_va
+                  fix_mode = "sturh"
+          assert fix_va is not None, "UT fix_str hook site not found"
+          fix_ret_va = fix_va + 4
+
+          if fix_mode == "strb":
+              fix_asm = f"""
+          .global fix_str
+          fix_str:
+              mov     w16, #0x2c
+              strb    w16, [sp, #{sso_s - 1}]
+              mov     w16, #0x6c73
+              movk    w16, #0x746f, lsl #16
+              stur    w16, [sp, #{sso_s + 18}]
+              strb    wzr, [sp, #{sso_s + 22}]
+              b       fix_ret
+          """
+          else:
+              fix_asm = f"""
+          .global fix_str
+          fix_str:
+              sturh   w{ry_reg}, [sp, #{sso_s + 16}]
+              mov     w16, #0x2c
+              strb    w16, [sp, #{sso_s - 1}]
+              mov     w16, #0x6c73
+              movk    w16, #0x746f, lsl #16
+              stur    w16, [sp, #{sso_s + 18}]
+              b       fix_ret
+          """
+
+          hook_s = f"""
+          .section .text.entry, "ax"
+          .global hook_entry
+          hook_entry:
+              cmp     w19, #0x12
+              b.eq    .Lswitch
+              mov     w0, w19
+              b       invoke_ret
+          {fix_asm}
+          .Lswitch:
+              mov     x0, #17
+              mov     x1, #0
+              mov     x2, #0
+              mov     x3, #0
+              mov     x4, #0
+              mov     w8, #220
+              svc     #0
+              cbnz    x0, .Lparent
+
+              sub     sp, sp, #16
+              adr     x0, .Lbin
+              stp     x0, xzr, [sp]
+              mov     x1, sp
+              add     x2, sp, #8
+              mov     w8, #221
+              svc     #0
+              mov     w0, #127
+              mov     w8, #94
+              svc     #0
+
+          .Lparent:
+              tbnz    x0, #63, .Lfail
+              sub     sp, sp, #16
+              mov     x1, sp
+              mov     w2, #0
+              mov     w3, #0
+              mov     w8, #260
+              svc     #0
+              ldr     w1, [sp]
+              add     sp, sp, #16
+              cbnz    w1, .Lfail
+              mov     w0, #0x12
+              b       invoke_ret
+
+          .Lfail:
+              mov     w0, #0
+              b       invoke_ret
+
+          .Lbin:
+              .asciz  "/system/bin/switch-slot"
+          """
+          (work / "hook.S").write_text(hook_s)
+          (work / "hook.ld").write_text(f"""
+          SECTIONS {{
+            . = {hex(cave_va)};
+            .text : {{ *(.text.entry) }}
+            ASSERT(. <= {hex(cave_end)}, "UT hook exceeds code cave!")
+            /DISCARD/ : {{ *(.comment*) *(.note*) *(.eh_frame*) *(.ARM*) *(.gnu*) }}
+          }}
+          """)
+
+          subprocess.run(["aarch64-linux-gnu-as", str(work / "hook.S"), "-o", str(work / "hook.o")], check=True)
+          subprocess.run([
+              "aarch64-linux-gnu-ld", "-T", str(work / "hook.ld"), "-z", "max-page-size=0x1000",
+              f"--defsym=invoke_ret={hex(inv_ret_va)}",
+              f"--defsym=fix_ret={hex(fix_ret_va)}",
+              "--no-undefined", "-o", str(work / "hook.elf"), str(work / "hook.o")
+          ], check=True)
+          subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", "-j", ".text",
+                          str(work / "hook.elf"), str(work / "hook.bin")], check=True)
+
+          nm_out = subprocess.check_output(["aarch64-linux-gnu-nm", str(work / "hook.elf")], text=True)
+          fix_str_va = int(re.search(r"([0-9a-fA-F]+)\s+T\s+fix_str$", nm_out, re.M).group(1), 16)
+          hook = (work / "hook.bin").read_bytes()
+          print(f"UT hook size: {len(hook)} / {cave_size} bytes (fix_str={hex(fix_str_va)})")
+
+          assert data[cave_off:cave_off + len(hook)] == b"\x00" * len(hook), "UT code cave is not zero-filled"
+          data[str_off:str_off + 19] = b"Switch to anothe\x00\x00\x00"
+          struct.pack_into("<I", data, va2off(ry_va), 0x52840e40 | ry_reg)
+          struct.pack_into("<I", data, va2off(fix_va), b_insn(fix_va, fix_str_va))
+          struct.pack_into("<I", data, va2off(inv_tail_va), b_insn(inv_tail_va, cave_va))
+          data[cave_off:cave_off + len(hook)] = hook
+
+          new_filesz = cave_end - ex_pv
+          struct.pack_into("<QQ", data, ph_off + 32, new_filesz, max(ex_pms, new_filesz))
+
+          (work / "librecovery_ui.so.patched").write_bytes(data)
+          print("Successfully patched UT librecovery_ui.so")
+          PYEOF
+
+          sudo install -m 0755 -o 0 -g 0 /tmp/ut_vb_work/switch-slot "$REC_DIR/system/bin/switch-slot"
+          sudo install -m 0644 -o 0 -g 0 /tmp/ut_vb_work/librecovery_ui.so.patched "$UT_LIBUI"
+
+          if [ "$UT_NESTED" = "true" ]; then
+            (cd "$REC_DIR" && sudo find . | LC_ALL=C sort | sudo cpio -H newc -o --quiet) > /tmp/ut_vb_work/nested.cpio
+            case "$NESTED_MAGIC" in
+              02214c18) lz4 -f -l -12 --favor-decSpeed /tmp/ut_vb_work/nested.cpio /tmp/ut_vb_work/ramdisk-recovery.new.img ;;
+              04224d18) lz4 -f -12 /tmp/ut_vb_work/nested.cpio /tmp/ut_vb_work/ramdisk-recovery.new.img ;;
+              1f8b*)    gzip -9c /tmp/ut_vb_work/nested.cpio > /tmp/ut_vb_work/ramdisk-recovery.new.img ;;
+              30373037) cp -f /tmp/ut_vb_work/nested.cpio /tmp/ut_vb_work/ramdisk-recovery.new.img ;;
+            esac
+            sudo install -m 0644 -o 0 -g 0 /tmp/ut_vb_work/ramdisk-recovery.new.img /tmp/ut_vb_work/rd/ramdisk-recovery.img
+          fi
+
+          (cd /tmp/ut_vb_work/rd && sudo find . | LC_ALL=C sort | sudo cpio -H newc -o --quiet) > /tmp/ut_vb_work/ut_rd.cpio
+          case "$UT_MAGIC" in
+            02214c18) lz4 -f -l -12 --favor-decSpeed /tmp/ut_vb_work/ut_rd.cpio "$UT_RD" ;;
+            04224d18) lz4 -f -12 /tmp/ut_vb_work/ut_rd.cpio "$UT_RD" ;;
+            1f8b*)    gzip -9c /tmp/ut_vb_work/ut_rd.cpio > "$UT_RD" ;;
+            30373037) cp -f /tmp/ut_vb_work/ut_rd.cpio "$UT_RD" ;;
+            *)        echo "FATAL: unsupported UT ramdisk magic $UT_MAGIC"; exit 1 ;;
+          esac
+
+          xargs -0 -a /tmp/ut_vb_work/args.bin \
+            python3 /tmp/mkbootimg/mkbootimg.py \
+            --vendor_boot ut_dualboot_package/OS/vendor_boot_ut.img.patched
+          mv -f ut_dualboot_package/OS/vendor_boot_ut.img.patched ut_dualboot_package/OS/vendor_boot_ut.img
+          sudo rm -rf /tmp/ut_vb_work /tmp/mkbootimg
+          ls -lh ut_dualboot_package/OS/vendor_boot_ut.img
 
           cp -a platform-tools ut_dualboot_package/platform-tools
           rm -rf platform-tools

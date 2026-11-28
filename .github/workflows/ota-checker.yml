@@ -1378,6 +1378,7 @@ jobs:
           str_va = off2va(str_off)
 
           ref_va = None
+          ref_reg = None
           pages = {}
           for off in range(ex_po, ex_po + ex_pfs - 4, 4):
               va = off - ex_po + ex_pv
@@ -1386,7 +1387,7 @@ jobs:
                   imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3)
                   if imm & (1 << 20): imm -= (1 << 21)
                   if va + imm == str_va:
-                      ref_va = va; break
+                      ref_va, ref_reg = va, insn & 0x1f; break
               elif (insn & 0x9f000000) == 0x90000000:
                   imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3)
                   if imm & (1 << 20): imm -= (1 << 21)
@@ -1395,47 +1396,52 @@ jobs:
                   rn = (insn >> 5) & 31
                   if rn in pages and va - pages[rn][1] <= 32:
                       if pages[rn][0] + ((insn >> 10) & 0xfff) == str_va:
-                          ref_va = va; break
+                          ref_va, ref_reg = va, insn & 0x1f; break
           assert ref_va is not None, "Reference to 'Reboot to recovery' not found"
 
-          # Find mov wReg, #0x7972 ("ry") and stack offset S from stur q0, [sp, #S]
+          # Find mov wReg, #0x7972 ("ry") and stack offset S from ldr qN, [x<ref_reg>] -> stur/str qN, [sp, #S]
           ry_va = None
           ry_reg = None
+          q_reg = None
           sso_s = None
-          q_loaded = False
-          for scan_va in range(ref_va, ref_va + 0x120, 4):
+          scan_end = min(ex_pv + ex_pfs, ref_va + 0x200)
+          for scan_va in range(ref_va, scan_end, 4):
               insn = struct.unpack_from("<I", data, va2off(scan_va))[0]
               if (insn & 0xffffffe0) == 0x528f2e40 and ry_va is None:
                   ry_va = scan_va
                   ry_reg = insn & 0x1f
-              if (insn & 0xfffffc1f) == 0x3dc00000:  # ldr q0, [xN]
-                  q_loaded = True
-              if q_loaded and sso_s is None and (insn & 0xffe00fff) == 0x3c8003e0:  # stur q0, [sp, #imm9]
+              if q_reg is None and (insn & 0xfffffc00) == 0x3dc00000 and ((insn >> 5) & 0x1f) == ref_reg:
+                  q_reg = insn & 0x1f
+              elif q_reg is not None and sso_s is None and (insn & 0xffe00fff) == (0x3c8003e0 | q_reg):
                   imm9 = (insn >> 12) & 0x1ff
                   if imm9 & 0x100: imm9 -= 0x200
-                  if 32 <= imm9 <= 220:
+                  if 16 <= imm9 <= 240:
                       sso_s = imm9
-          assert ry_va is not None and sso_s is not None, f"SSO pattern not found (ry={ry_va}, s={sso_s})"
+              elif q_reg is not None and sso_s is None and (insn & 0xffc003ff) == (0x3d8003e0 | q_reg):
+                  imm12 = ((insn >> 10) & 0xfff) * 16
+                  if 16 <= imm12 <= 240:
+                      sso_s = imm12
+          assert ry_va is not None and sso_s is not None, f"SSO pattern not found (ref_reg=x{ref_reg}, q={q_reg}, ry={ry_va}, s={sso_s})"
 
-          # Find strb wzr, [sp, #(S+18)] or sturh wReg, [sp, #(S+16)] to hook fix_str
+          # Hook the LAST store touching this SSO string so earlier stores cannot overwrite length/tail
           fix_va = None
           fix_mode = None
-          target_strb = 0x390003ff | (((sso_s + 18) & 0xfff) << 10)
+          target_len   = 0x390003e0 | (((sso_s - 1) & 0xfff) << 10)
+          target_strb  = 0x390003ff | (((sso_s + 18) & 0xfff) << 10)
           target_sturh = 0x780003e0 | (((sso_s + 16) & 0x1ff) << 12) | ry_reg
-          for scan_va in range(ref_va, ref_va + 0x1c0, 4):
+          for scan_va in range(ref_va, scan_end, 4):
               insn = struct.unpack_from("<I", data, va2off(scan_va))[0]
               if insn == target_strb:
-                  fix_va = scan_va
-                  fix_mode = "strb"
-                  break
-              if insn == target_sturh:
-                  fix_va = scan_va
-                  fix_mode = "sturh"
-          assert fix_va is not None, "fix_str hook site not found"
+                  fix_va, fix_mode = scan_va, "strb"
+              elif insn == target_sturh:
+                  fix_va, fix_mode = scan_va, "sturh"
+              elif (insn & 0xffffffe0) == target_len and (insn & 0x1f) != 31:
+                  fix_va, fix_mode = scan_va, "len"
+          assert fix_va is not None, f"fix_str hook site not found (S={sso_s}, ry_reg=w{ry_reg})"
           fix_ret_va = fix_va + 4
-          print(f"SSO S={sso_s} ry_va={hex(ry_va)} (w{ry_reg}) fix_va={hex(fix_va)} ({fix_mode})")
+          print(f"SSO ref_reg=x{ref_reg} q{q_reg} S={sso_s} ry_va={hex(ry_va)} (w{ry_reg}) fix_va={hex(fix_va)} ({fix_mode})")
 
-          if fix_mode == "strb":
+          if fix_mode in ("strb", "len"):
               fix_asm = f"""
           .global fix_str
           fix_str:
@@ -2806,6 +2812,7 @@ jobs:
           str_va = off2va(str_off)
 
           ref_va = None
+          ref_reg = None
           pages = {}
           for off in range(ex_po, ex_po + ex_pfs - 4, 4):
               va = off - ex_po + ex_pv
@@ -2814,7 +2821,7 @@ jobs:
                   imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3)
                   if imm & (1 << 20): imm -= (1 << 21)
                   if va + imm == str_va:
-                      ref_va = va; break
+                      ref_va, ref_reg = va, insn & 0x1f; break
               elif (insn & 0x9f000000) == 0x90000000:
                   imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3)
                   if imm & (1 << 20): imm -= (1 << 21)
@@ -2823,44 +2830,50 @@ jobs:
                   rn = (insn >> 5) & 31
                   if rn in pages and va - pages[rn][1] <= 32:
                       if pages[rn][0] + ((insn >> 10) & 0xfff) == str_va:
-                          ref_va = va; break
+                          ref_va, ref_reg = va, insn & 0x1f; break
           assert ref_va is not None, "Reference to 'Reboot to recovery' not found"
 
           ry_va = None
           ry_reg = None
+          q_reg = None
           sso_s = None
-          q_loaded = False
-          for scan_va in range(ref_va, ref_va + 0x120, 4):
+          scan_end = min(ex_pv + ex_pfs, ref_va + 0x200)
+          for scan_va in range(ref_va, scan_end, 4):
               insn = struct.unpack_from("<I", data, va2off(scan_va))[0]
               if (insn & 0xffffffe0) == 0x528f2e40 and ry_va is None:
                   ry_va = scan_va
                   ry_reg = insn & 0x1f
-              if (insn & 0xfffffc1f) == 0x3dc00000:
-                  q_loaded = True
-              if q_loaded and sso_s is None and (insn & 0xffe00fff) == 0x3c8003e0:
+              if q_reg is None and (insn & 0xfffffc00) == 0x3dc00000 and ((insn >> 5) & 0x1f) == ref_reg:
+                  q_reg = insn & 0x1f
+              elif q_reg is not None and sso_s is None and (insn & 0xffe00fff) == (0x3c8003e0 | q_reg):
                   imm9 = (insn >> 12) & 0x1ff
                   if imm9 & 0x100: imm9 -= 0x200
-                  if 32 <= imm9 <= 220:
+                  if 16 <= imm9 <= 240:
                       sso_s = imm9
-          assert ry_va is not None and sso_s is not None, f"UT SSO pattern not found (ry={ry_va}, s={sso_s})"
+              elif q_reg is not None and sso_s is None and (insn & 0xffc003ff) == (0x3d8003e0 | q_reg):
+                  imm12 = ((insn >> 10) & 0xfff) * 16
+                  if 16 <= imm12 <= 240:
+                      sso_s = imm12
+          assert ry_va is not None and sso_s is not None, f"UT SSO pattern not found (ref_reg=x{ref_reg}, q={q_reg}, ry={ry_va}, s={sso_s})"
 
           fix_va = None
           fix_mode = None
-          target_strb = 0x390003ff | (((sso_s + 18) & 0xfff) << 10)
+          target_len   = 0x390003e0 | (((sso_s - 1) & 0xfff) << 10)
+          target_strb  = 0x390003ff | (((sso_s + 18) & 0xfff) << 10)
           target_sturh = 0x780003e0 | (((sso_s + 16) & 0x1ff) << 12) | ry_reg
-          for scan_va in range(ref_va, ref_va + 0x1c0, 4):
+          for scan_va in range(ref_va, scan_end, 4):
               insn = struct.unpack_from("<I", data, va2off(scan_va))[0]
               if insn == target_strb:
-                  fix_va = scan_va
-                  fix_mode = "strb"
-                  break
-              if insn == target_sturh:
-                  fix_va = scan_va
-                  fix_mode = "sturh"
-          assert fix_va is not None, "UT fix_str hook site not found"
+                  fix_va, fix_mode = scan_va, "strb"
+              elif insn == target_sturh:
+                  fix_va, fix_mode = scan_va, "sturh"
+              elif (insn & 0xffffffe0) == target_len and (insn & 0x1f) != 31:
+                  fix_va, fix_mode = scan_va, "len"
+          assert fix_va is not None, f"UT fix_str hook site not found (S={sso_s}, ry_reg=w{ry_reg})"
           fix_ret_va = fix_va + 4
+          print(f"UT SSO ref_reg=x{ref_reg} q{q_reg} S={sso_s} ry_va={hex(ry_va)} (w{ry_reg}) fix_va={hex(fix_va)} ({fix_mode})")
 
-          if fix_mode == "strb":
+          if fix_mode in ("strb", "len"):
               fix_asm = f"""
           .global fix_str
           fix_str:

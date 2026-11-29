@@ -708,7 +708,7 @@ jobs:
         if: steps.check.outputs.new_update == 'true'
         run: git clone --branch v4 --depth 1 https://github.com/ravindu644/Android_Image_Tools.git
 
-      - name: Patch props, fix VoLTE & Iran APNs, remove stock Updater/Multi-Boot, and inject Switch to Linux
+      - name: Patch props, fix VoLTE/APNs & UDFPS dimming, remove stock Updater/Multi-Boot, and inject Switch to Linux
         if: steps.check.outputs.new_update == 'true'
         run: |
           set -euo pipefail
@@ -948,6 +948,152 @@ jobs:
           iran_apn_count=$(grep -c 'mcc="432"' "$APN_XML" || true)
           echo "Patched Iran APNs -> $APN_XML ($iran_apn_count entries)"
           [ "${iran_apn_count:-0}" -eq 13 ] || { echo "FATAL: unexpected Iran APN count ($iran_apn_count)"; exit 1; }
+
+          SYSUI_ODEX=""
+          for cand in \
+            "EXTRACTED_IMAGES/extracted_system_ext/priv-app/SystemUI/oat/arm64/SystemUI.odex" \
+            "EXTRACTED_IMAGES/extracted_system_ext/system_ext/priv-app/SystemUI/oat/arm64/SystemUI.odex"; do
+            [ -f "$cand" ] && { SYSUI_ODEX="$cand"; break; }
+          done
+          [ -n "$SYSUI_ODEX" ] || { echo "FATAL: SystemUI.odex not found"; exit 1; }
+          sudo python3 - "$SYSUI_ODEX" << 'PYEOF'
+          import math
+          import re
+          import struct
+          import sys
+
+          path = sys.argv[1]
+          k = 0.72
+          b0 = 1
+          k_eff = k / math.sqrt(1.0 + b0 / 255.0)
+          k_bits = struct.unpack("<I", struct.pack("<f", k_eff))[0]
+
+          data = open(path, "rb").read()
+          if data[:4] != b"\x7fELF" or data[4] != 2:
+              raise SystemExit("FATAL: SystemUI.odex is not a valid 64-bit ELF")
+
+          e_shoff = struct.unpack_from("<Q", data, 40)[0]
+          e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+          shstr_off = struct.unpack_from("<Q", data, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+
+          text_off = None
+          text_size = None
+          for i in range(e_shnum):
+              off = e_shoff + i * e_shentsize
+              sh_name, _, _, _, sh_offset, sh_size = struct.unpack_from("<IIQQQQ", data, off)
+              end = data.index(b"\x00", shstr_off + sh_name)
+              if data[shstr_off + sh_name:end] == b".text":
+                  text_off, text_size = sh_offset, sh_size
+                  break
+
+          if text_off is None:
+              raise SystemExit("FATAL: .text section not found in SystemUI.odex")
+
+          text_end = text_off + text_size
+          text = data[text_off:text_end]
+
+          matches = []
+          for m in re.finditer(rb".[\x64-\x67]\x00\x71", text, re.DOTALL):
+              pos = m.start()
+              if (pos % 4) != 0 or pos < 16 or pos + 8 > text_size:
+                  continue
+              code_off = text_off + pos - 16
+              w0, w1, w2, w3, w4, w5 = struct.unpack_from("<6I", data, code_off)
+
+              if (w4 & 0xfffffc1f) != 0x7100641f:
+                  continue
+              wb = (w4 >> 5) & 31
+              if wb == 31:
+                  continue
+
+              if (w0 & 0xfffffc00) != 0x1e220000 or ((w0 >> 5) & 31) != wb:
+                  continue
+              sa = w0 & 31
+
+              if (w1 & 0xffe0fc00) != 0x1e201800 or (w1 & 31) != sa or ((w1 >> 5) & 31) != sa:
+                  continue
+              s255 = (w1 >> 16) & 31
+
+              if (w2 & 0xffe0fc00) != 0x1e203800 or (w2 & 31) != sa or ((w2 >> 16) & 31) != sa:
+                  continue
+              sone = (w2 >> 5) & 31
+
+              if (w3 & 0xffe0fc00) != 0x1e200800:
+                  continue
+              smul = w3 & 31
+              rn3, rm3 = (w3 >> 5) & 31, (w3 >> 16) & 31
+              if rn3 == sa:
+                  sk = rm3
+              elif rm3 == sa:
+                  sk = rn3
+              else:
+                  continue
+
+              if (w5 & 0xffe00c00) != 0x1e200c00:
+                  continue
+              cond = (w5 >> 12) & 15
+              rn5, rm5 = (w5 >> 5) & 31, (w5 >> 16) & 31
+              if not ((cond == 0xa and rn5 == sa and rm5 == smul) or (cond == 0xb and rn5 == smul and rm5 == sa)):
+                  continue
+              sout = w5 & 31
+
+              k_pools = set()
+              p255_pools = set()
+              scan_lo = max(text_off, code_off - 0x300)
+              for pc in range(scan_lo, code_off, 4):
+                  insn = struct.unpack_from("<I", data, pc)[0]
+                  if (insn & 0xff000000) == 0x1c000000:
+                      rt = insn & 31
+                      imm19 = (insn >> 5) & 0x7ffff
+                      if imm19 & 0x40000:
+                          imm19 -= 0x80000
+                      tgt = pc + imm19 * 4
+                      if text_off <= tgt <= text_end - 4:
+                          val = struct.unpack_from("<I", data, tgt)[0]
+                          if rt == sk and val == 0x3f733333:
+                              k_pools.add(tgt)
+                          elif rt == s255 and val == 0x437f0000:
+                              p255_pools.add(tgt)
+
+              if k_pools and p255_pools:
+                  matches.append((code_off, wb, sa, s255, sone, sk, sout, sorted(k_pools)))
+
+          if len(matches) != 1:
+              raise SystemExit(f"FATAL: expected 1 UDFPS dimming site in SystemUI.odex, found {len(matches)}")
+
+          code_off, wb, sa, s255, sone, sk, sout, k_pools = matches[0]
+          wtmp = 1 if wb == 0 else 16
+          new_code = struct.pack(
+              "<6I",
+              0x11000000 | ((b0 & 0xfff) << 10) | (wb << 5) | wtmp,
+              0x1e220000 | (wtmp << 5) | sa,
+              0x1e201800 | (s255 << 16) | (sa << 5) | sa,
+              0x1e21c000 | (sa << 5) | sa,
+              0x1e200800 | (sk << 16) | (sa << 5) | sa,
+              0x1e203800 | (sa << 16) | (sone << 5) | sout,
+          )
+          new_k = struct.pack("<I", k_bits)
+
+          with open(path, "r+b") as f:
+              f.seek(code_off)
+              f.write(new_code)
+              for off in k_pools:
+                  f.seek(off)
+                  f.write(new_k)
+              f.flush()
+
+          verify = open(path, "rb").read()
+          if verify[code_off:code_off + 24] != new_code:
+              raise SystemExit("FATAL: post-patch code verification failed")
+          for off in k_pools:
+              if verify[off:off + 4] != new_k:
+                  raise SystemExit(f"FATAL: post-patch pool verification failed at 0x{off:08x}")
+
+          print(
+              f"Patched UDFPS dimming in {path}: code=0x{code_off:08x} "
+              f"pools={[hex(x) for x in k_pools]} k_eff={k_eff:.5f}"
+          )
+          PYEOF
 
           for part in system product system_ext; do
             meta="EXTRACTED_IMAGES/extracted_${part}/.repack_info/metadata.txt"

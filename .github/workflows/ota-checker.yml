@@ -28,6 +28,13 @@ jobs:
   build-vollaos:
     if: github.event_name == 'schedule' || inputs.build_vollaos == true
     runs-on: ubuntu-24.04
+    outputs:
+      new_update: ${{ steps.check.outputs.new_update }}
+      version: ${{ steps.check.outputs.version }}
+      version_date: ${{ steps.check.outputs.version_date }}
+      date_formatted: ${{ steps.check.outputs.date_formatted }}
+      android_major: ${{ steps.check.outputs.android_major }}
+      download_url: ${{ steps.tg_upload.outputs.download_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -1915,8 +1922,8 @@ jobs:
         if: steps.check.outputs.new_update == 'true'
         run: |
           cd flash_package
-          echo "Compressing VollaOS flash package with 7z multi-volume..."
-          7z a -v1900m -mx=6 ../volla-algiz-stable.7z *
+          echo "Compressing VollaOS flash package with 7z multi-volume (1850 MiB parts for Telegram)..."
+          7z a -v1850m -mx=6 ../volla-algiz-stable.7z *
           cd ..
           rm -rf flash_package
           echo "Parts created:"
@@ -1927,167 +1934,191 @@ jobs:
         if: steps.check.outputs.new_update == 'true'
         run: rm -rf platform-tools dualboot_artifacts
 
-      - name: Create GitHub Release
-        if: steps.check.outputs.new_update == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: stable-${{ steps.check.outputs.version_date }}
-          name: "Volla Algiz Stable ${{ steps.check.outputs.version_date }}"
-          body: |
-            Please read the README:
-            - [README (English)](https://github.com/sajjad85gh/zahedan-vollaos-rom-porter/blob/main/README.md)
-            - [README (فارسی)](https://github.com/sajjad85gh/zahedan-vollaos-rom-porter/blob/main/README.fa.md)
-          files: |
-            volla-algiz-stable.7z.*
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-
-      - name: Download screenshot image
-        if: steps.check.outputs.new_update == 'true'
-        run: |
-          curl -L -o screenshot.png "https://z-cdn-media.chatglm.cn/files/40c1865c-a678-4635-8d1a-e825b6a98a9e.png?auth_key=1888329201-ece16c0436304cbeb954220220bc5d02-0-bcddfa18ea7eab497ac6333cc14dd176"
-          if [ ! -f screenshot.png ] || [ ! -s screenshot.png ]; then
-              echo "WARNING: Failed to download screenshot, will send text-only message"
-              echo "HAS_SCREENSHOT=false" >> "$GITHUB_ENV"
-          else
-              echo "HAS_SCREENSHOT=true" >> "$GITHUB_ENV"
-              echo "Screenshot downloaded: $(du -h screenshot.png | cut -f1)"
-          fi
-
-      - name: Send Telegram notification
+      - name: Upload VollaOS package to Telegram group
+        id: tg_upload
         if: steps.check.outputs.new_update == 'true'
         env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/stable-${{ steps.check.outputs.version_date }}"
-
-          cat > caption.txt << 'CAPEOF'
-          #VollaOS #Rom #Port #Unofficial #U #zahedan
-
-          <b><u>VollaOS __VERSION__ | Android __ANDROID_MAJOR__.</u></b>
-          <b>Updated: __DATE__</b>
-
-          <blockquote>• Stock updater &amp; Multi-Boot removed
-          • Linux Mobile Dual-Boot ready (One-tap OS Switcher built-in)
-          • Separate Ubuntu Touch Slot B zip included
-          • Don’t use adb sideload for updates!</blockquote>
-
-          ×| <a href="__RELEASE_URL__">Download</a>
-          ×| <a href="https://t.me/dariabond_group/166487">Screenshot</a>
-          ×| <a href="https://t.me/dariabond_group/172813">Flashing Guide</a>
-
-          <b>Bugs:</b>
-          <blockquote>• You tell me</blockquote>
-
-          <b>Notes:</b>
-          <blockquote>• Vanilla build
-          • To enable UDFPS while the screen is off, see the #udfps_longpress_screenoff note
-          • MicroG included
-          • Back up important partitions (see the #important_backups note)
-          • Report bugs with proper logs</blockquote>
-
-          <blockquote><i>⚠ This ROM is built automatically and may brick your device. Flash at your own risk.</i></blockquote>
-
-          By @Itis_sajjad
-
-          @dariabond_updates | @dariabond_group
-          CAPEOF
-
-          sed -i "s|__VERSION__|${{ steps.check.outputs.version }}|g" caption.txt
-          sed -i "s|__ANDROID_MAJOR__|${{ steps.check.outputs.android_major }}|g" caption.txt
-          sed -i "s|__DATE__|${{ steps.check.outputs.date_formatted }}|g" caption.txt
-          sed -i "s|__RELEASE_URL__|${RELEASE_URL}|g" caption.txt
-
-          if [ "$HAS_SCREENSHOT" = "true" ]; then
-              echo "Sending photo message to Telegram..."
-              curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto" \
-                -F "chat_id=${TELEGRAM_CHAT_ID}" \
-                -F "photo=@screenshot.png" \
-                -F "caption=<caption.txt" \
-                -F "parse_mode=HTML" \
-                -F "disable_web_page_preview=true"
-          else
-              echo "Sending text-only message to Telegram..."
-              curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-                -F "chat_id=${TELEGRAM_CHAT_ID}" \
-                -F "text=<caption.txt" \
-                -F "parse_mode=HTML" \
-                -F "disable_web_page_preview=true"
-          fi
-          echo "Telegram notification sent."
-
-      - name: Save version state
-        if: steps.check.outputs.new_update == 'true'
-        env:
-          STATE_KEY: VollaOS
-          STATE_VALUE: ${{ steps.check.outputs.version_date }}
+          TELEGRAM_UPLOAD_CHAT_ID: "1914377102"
+          TELEGRAM_UPLOAD_USERNAME: "dariabond_group"
+          BUILD_TITLE: "VollaOS ${{ steps.check.outputs.version }} | Android ${{ steps.check.outputs.android_major }} (${{ steps.check.outputs.date_formatted }})"
+          EXTRA_NOTE_HTML: "Download all parts into one folder and extract .001 with 7-Zip."
+          FILE_GLOB: "volla-algiz-stable.7z.*"
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          pip install --quiet telethon
+          pip install --quiet cryptg || true
 
-          BRANCH="${GITHUB_REF_NAME}"
-          for attempt in 1 2 3 4 5; do
-            git fetch origin "$BRANCH"
-            git reset --hard "origin/$BRANCH"
-
-            python3 - << 'PYEOF'
+          python3 - << 'PYEOF'
+          import asyncio
+          import glob
+          import hashlib
+          import html
           import os
+          import sys
+          from pathlib import Path
+          from telethon import TelegramClient
+          from telethon.tl.types import PeerChannel
 
-          state_file = "last_version.txt"
-          key = os.environ["STATE_KEY"]
-          value = os.environ["STATE_VALUE"]
+          GUIDE_URL = "https://github.com/sajjad85gh/zahedan-vollaos-rom-porter/blob/main/README.fa.md"
 
-          entries = {}
-          order = []
-          if os.path.exists(state_file):
-              with open(state_file, "r", encoding="utf-8") as f:
-                  for raw in f:
-                      line = raw.strip()
-                      if not line or line.startswith("#"):
-                          continue
-                      if ":" in line:
-                          k, v = line.split(":", 1)
-                          k, v = k.strip(), v.strip()
-                          if k not in entries:
-                              order.append(k)
-                          entries[k] = v
-                      elif "VollaOS" not in entries:
-                          order.append("VollaOS")
-                          entries["VollaOS"] = line
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
 
-          if key not in entries:
-              order.append(key)
-          entries[key] = value
+          def set_output(name: str, value: str) -> None:
+              github_output = os.environ.get("GITHUB_OUTPUT")
+              if github_output:
+                  with open(github_output, "a", encoding="utf-8") as f:
+                      f.write(f"{name}={value}\n")
 
-          with open(state_file, "w", encoding="utf-8", newline="\n") as f:
-              for k in order:
-                  f.write(f"{k}:{entries[k]}\n")
+          def normalize_channel_ids(raw_id: str):
+              cleaned = raw_id.strip()
+              if cleaned.startswith("-100"):
+                  bare = int(cleaned[4:])
+              else:
+                  bare = abs(int(cleaned))
+              full = int(f"-100{bare}")
+              return bare, full
+
+          async def resolve_target_group(client: TelegramClient, raw_id: str, username: str):
+              bare_id, full_id = normalize_channel_ids(raw_id)
+              uname = username.strip().lstrip("@")
+              resolved_by_uname = None
+
+              if uname:
+                  try:
+                      ent = await client.get_entity(uname)
+                      resolved_by_uname = ent
+                      if getattr(ent, "id", None) == bare_id:
+                          print(f"Resolved target group @{uname} (id={bare_id}).")
+                          return ent, bare_id
+                  except Exception as exc:
+                      print(f"Username lookup for @{uname} failed: {exc}")
+
+              for ref in (PeerChannel(bare_id), full_id):
+                  try:
+                      ent = await client.get_entity(ref)
+                      print(f"Resolved target group by numeric ID {bare_id}.")
+                      return ent, bare_id
+                  except Exception as exc:
+                      print(f"Numeric lookup for {ref} failed: {exc}")
+
+              if resolved_by_uname is not None:
+                  print(
+                      f"WARNING: @{uname} resolved to id={getattr(resolved_by_uname, 'id', None)} "
+                      f"(configured id={bare_id}); using @{uname}."
+                  )
+                  return resolved_by_uname, getattr(resolved_by_uname, "id", bare_id)
+
+              raise SystemExit(
+                  f"FATAL: Could not resolve Telegram upload group (id={bare_id}, username=@{uname}). "
+                  "Ensure the bot is an admin in the group."
+              )
+
+          async def main() -> None:
+              api_id_raw = os.environ.get("TELEGRAM_API_ID", "").strip()
+              api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
+              bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              if not api_id_raw or not api_hash or not bot_token:
+                  raise SystemExit(
+                      "FATAL: TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_BOT_TOKEN secrets must be set."
+                  )
+
+              file_glob = os.environ["FILE_GLOB"]
+              files = sorted(Path(p) for p in glob.glob(file_glob) if Path(p).is_file())
+              if not files:
+                  raise SystemExit(f"FATAL: No files matched pattern '{file_glob}'")
+
+              build_title = os.environ.get("BUILD_TITLE", "Unofficial Port Build")
+              extra_note = os.environ.get("EXTRA_NOTE_HTML", "")
+              raw_chat_id = os.environ.get("TELEGRAM_UPLOAD_CHAT_ID", "1914377102")
+              upload_username = os.environ.get("TELEGRAM_UPLOAD_USERNAME", "dariabond_group")
+
+              client = TelegramClient("tg_upload_session", int(api_id_raw), api_hash)
+              await client.start(bot_token=bot_token)
+
+              try:
+                  entity, bare_id = await resolve_target_group(client, raw_chat_id, upload_username)
+                  total_files = len(files)
+                  first_msg_id = None
+                  safe_title = html.escape(build_title)
+
+                  for idx, file_path in enumerate(files, start=1):
+                      size_mb = file_path.stat().st_size / (1024 * 1024)
+                      safe_name = html.escape(file_path.name)
+                      print(f"[{idx}/{total_files}] Computing SHA-256 for {file_path.name} ({size_mb:.1f} MiB)...")
+                      digest = sha256_file(file_path)
+
+                      last_bucket = {"val": -1}
+                      def progress_cb(current: int, total: int) -> None:
+                          if total <= 0:
+                              return
+                          pct = int((current * 100) / total)
+                          bucket = pct // 20
+                          if bucket > last_bucket["val"]:
+                              last_bucket["val"] = bucket
+                              print(f"  Upload progress ({file_path.name}): {pct}%")
+
+                      part_label = (
+                          f"Part {idx}/{total_files}: <code>{safe_name}</code> ({size_mb:.1f} MiB)"
+                          if total_files > 1
+                          else f"File: <code>{safe_name}</code> ({size_mb:.1f} MiB)"
+                      )
+                      caption_lines = [
+                          f"<b>{safe_title}</b>",
+                          part_label,
+                          f"SHA-256: <code>{digest}</code>",
+                      ]
+                      if extra_note:
+                          caption_lines.append(extra_note)
+                      caption_lines.append(f'×| <a href="{GUIDE_URL}">آموزش نصب</a>')
+                      caption = "\n".join(caption_lines)
+
+                      print(f"[{idx}/{total_files}] Uploading {file_path.name} to Telegram group...")
+                      msg = await client.send_file(
+                          entity,
+                          file=str(file_path),
+                          caption=caption,
+                          force_document=True,
+                          parse_mode="html",
+                          progress_callback=progress_cb,
+                      )
+                      if first_msg_id is None:
+                          first_msg_id = msg.id
+                      print(f"[{idx}/{total_files}] Uploaded {file_path.name} (message_id={msg.id}).")
+
+                  group_username = getattr(entity, "username", None)
+                  if group_username:
+                      download_url = f"https://t.me/{group_username}/{first_msg_id}"
+                  else:
+                      download_url = f"https://t.me/c/{bare_id}/{first_msg_id}"
+
+                  print(f"Telegram upload complete. Primary download link: {download_url}")
+                  set_output("download_url", download_url)
+              finally:
+                  await client.disconnect()
+
+          if __name__ == "__main__":
+              asyncio.run(main())
           PYEOF
 
-            git add last_version.txt
-            if git diff --cached --quiet; then
-              echo "last_version.txt already up to date (${STATE_KEY}:${STATE_VALUE})."
-              exit 0
-            fi
-
-            git commit -m "Update ${STATE_KEY} last version to ${STATE_VALUE}"
-            if git push origin "HEAD:${BRANCH}"; then
-              echo "Saved ${STATE_KEY}:${STATE_VALUE} to last_version.txt."
-              exit 0
-            fi
-
-            echo "git push failed (attempt ${attempt}/5); retrying..."
-            sleep 3
-          done
-
-          echo "FATAL: Failed to push last_version.txt after 5 attempts."
-          exit 1
+          rm -f volla-algiz-stable.7z.* tg_upload_session.session*
 
   build-ubuntu-touch:
     if: github.event_name == 'schedule' || inputs.build_ubuntu_touch == true
     runs-on: ubuntu-24.04
+    outputs:
+      new_update: ${{ steps.check_ut.outputs.new_update }}
+      ut_version: ${{ steps.check_ut.outputs.ut_version }}
+      version_date: ${{ steps.check_ut.outputs.version_date }}
+      date_formatted: ${{ steps.check_ut.outputs.date_formatted }}
+      download_url: ${{ steps.tg_upload_ut.outputs.download_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -3366,11 +3397,11 @@ jobs:
 
           ZIP_SIZE=$(stat -c%s volla-algiz-ubuntu-touch-dualboot.zip)
           echo "Ubuntu Touch dual-boot zip size: $ZIP_SIZE bytes"
-          if [ "$ZIP_SIZE" -gt 1992294400 ]; then
-            echo "Zip exceeds 1900 MiB GitHub Release limit; splitting into 7z parts..."
+          if [ "$ZIP_SIZE" -gt 1939865600 ]; then
+            echo "Zip exceeds 1850 MiB Telegram upload limit; splitting into 7z parts..."
             mkdir -p tmp_repack && unzip -q volla-algiz-ubuntu-touch-dualboot.zip -d tmp_repack
             rm -f volla-algiz-ubuntu-touch-dualboot.zip
-            (cd tmp_repack && 7z a -v1900m -mx=6 ../volla-algiz-ubuntu-touch-dualboot.7z *)
+            (cd tmp_repack && 7z a -v1850m -mx=6 ../volla-algiz-ubuntu-touch-dualboot.7z *)
             rm -rf tmp_repack
           fi
           ls -lh volla-algiz-ubuntu-touch-dualboot.*
@@ -3381,30 +3412,475 @@ jobs:
         if: steps.check_ut.outputs.new_update == 'true'
         run: rm -rf platform-tools dualboot_artifacts
 
-      - name: Create GitHub Release (Ubuntu Touch)
+      - name: Upload Ubuntu Touch dual-boot package to Telegram group
+        id: tg_upload_ut
         if: steps.check_ut.outputs.new_update == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ubuntu-touch-${{ steps.check_ut.outputs.version_date }}
-          name: "Ubuntu Touch Dual-Boot ${{ steps.check_ut.outputs.ut_version }} (${{ steps.check_ut.outputs.version_date }})"
-          body: |
-            Please read the README:
-            - [README (English)](https://github.com/sajjad85gh/zahedan-vollaos-rom-porter/blob/main/README.md)
-            - [README (فارسی)](https://github.com/sajjad85gh/zahedan-vollaos-rom-porter/blob/main/README.fa.md)
-          files: |
-            volla-algiz-ubuntu-touch-dualboot.*
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_UPLOAD_CHAT_ID: "1914377102"
+          TELEGRAM_UPLOAD_USERNAME: "dariabond_group"
+          BUILD_TITLE: "Ubuntu Touch Dual-Boot (Slot B) — ${{ steps.check_ut.outputs.ut_version }} (${{ steps.check_ut.outputs.date_formatted }})"
+          EXTRA_NOTE_HTML: "Slot B add-on package for Daria Bond I (zahedan)."
+          FILE_GLOB: "volla-algiz-ubuntu-touch-dualboot.*"
+        run: |
+          set -euo pipefail
+          pip install --quiet telethon
+          pip install --quiet cryptg || true
 
-      - name: Save Ubuntu Touch version state
-        if: steps.check_ut.outputs.new_update == 'true'
+          python3 - << 'PYEOF'
+          import asyncio
+          import glob
+          import hashlib
+          import html
+          import os
+          import sys
+          from pathlib import Path
+          from telethon import TelegramClient
+          from telethon.tl.types import PeerChannel
+
+          GUIDE_URL = "https://github.com/sajjad85gh/zahedan-vollaos-rom-porter/blob/main/README.fa.md"
+
+          def sha256_file(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def set_output(name: str, value: str) -> None:
+              github_output = os.environ.get("GITHUB_OUTPUT")
+              if github_output:
+                  with open(github_output, "a", encoding="utf-8") as f:
+                      f.write(f"{name}={value}\n")
+
+          def normalize_channel_ids(raw_id: str):
+              cleaned = raw_id.strip()
+              if cleaned.startswith("-100"):
+                  bare = int(cleaned[4:])
+              else:
+                  bare = abs(int(cleaned))
+              full = int(f"-100{bare}")
+              return bare, full
+
+          async def resolve_target_group(client: TelegramClient, raw_id: str, username: str):
+              bare_id, full_id = normalize_channel_ids(raw_id)
+              uname = username.strip().lstrip("@")
+              resolved_by_uname = None
+
+              if uname:
+                  try:
+                      ent = await client.get_entity(uname)
+                      resolved_by_uname = ent
+                      if getattr(ent, "id", None) == bare_id:
+                          print(f"Resolved target group @{uname} (id={bare_id}).")
+                          return ent, bare_id
+                  except Exception as exc:
+                      print(f"Username lookup for @{uname} failed: {exc}")
+
+              for ref in (PeerChannel(bare_id), full_id):
+                  try:
+                      ent = await client.get_entity(ref)
+                      print(f"Resolved target group by numeric ID {bare_id}.")
+                      return ent, bare_id
+                  except Exception as exc:
+                      print(f"Numeric lookup for {ref} failed: {exc}")
+
+              if resolved_by_uname is not None:
+                  print(
+                      f"WARNING: @{uname} resolved to id={getattr(resolved_by_uname, 'id', None)} "
+                      f"(configured id={bare_id}); using @{uname}."
+                  )
+                  return resolved_by_uname, getattr(resolved_by_uname, "id", bare_id)
+
+              raise SystemExit(
+                  f"FATAL: Could not resolve Telegram upload group (id={bare_id}, username=@{uname}). "
+                  "Ensure the bot is an admin in the group."
+              )
+
+          async def main() -> None:
+              api_id_raw = os.environ.get("TELEGRAM_API_ID", "").strip()
+              api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
+              bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              if not api_id_raw or not api_hash or not bot_token:
+                  raise SystemExit(
+                      "FATAL: TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_BOT_TOKEN secrets must be set."
+                  )
+
+              file_glob = os.environ["FILE_GLOB"]
+              files = sorted(Path(p) for p in glob.glob(file_glob) if Path(p).is_file())
+              if not files:
+                  raise SystemExit(f"FATAL: No files matched pattern '{file_glob}'")
+
+              build_title = os.environ.get("BUILD_TITLE", "Unofficial Port Build")
+              extra_note = os.environ.get("EXTRA_NOTE_HTML", "")
+              raw_chat_id = os.environ.get("TELEGRAM_UPLOAD_CHAT_ID", "1914377102")
+              upload_username = os.environ.get("TELEGRAM_UPLOAD_USERNAME", "dariabond_group")
+
+              client = TelegramClient("tg_upload_session", int(api_id_raw), api_hash)
+              await client.start(bot_token=bot_token)
+
+              try:
+                  entity, bare_id = await resolve_target_group(client, raw_chat_id, upload_username)
+                  total_files = len(files)
+                  first_msg_id = None
+                  safe_title = html.escape(build_title)
+
+                  for idx, file_path in enumerate(files, start=1):
+                      size_mb = file_path.stat().st_size / (1024 * 1024)
+                      safe_name = html.escape(file_path.name)
+                      print(f"[{idx}/{total_files}] Computing SHA-256 for {file_path.name} ({size_mb:.1f} MiB)...")
+                      digest = sha256_file(file_path)
+
+                      last_bucket = {"val": -1}
+                      def progress_cb(current: int, total: int) -> None:
+                          if total <= 0:
+                              return
+                          pct = int((current * 100) / total)
+                          bucket = pct // 20
+                          if bucket > last_bucket["val"]:
+                              last_bucket["val"] = bucket
+                              print(f"  Upload progress ({file_path.name}): {pct}%")
+
+                      part_label = (
+                          f"Part {idx}/{total_files}: <code>{safe_name}</code> ({size_mb:.1f} MiB)"
+                          if total_files > 1
+                          else f"File: <code>{safe_name}</code> ({size_mb:.1f} MiB)"
+                      )
+                      caption_lines = [
+                          f"<b>{safe_title}</b>",
+                          part_label,
+                          f"SHA-256: <code>{digest}</code>",
+                      ]
+                      if extra_note:
+                          caption_lines.append(extra_note)
+                      caption_lines.append(f'×| <a href="{GUIDE_URL}">آموزش نصب</a>')
+                      caption = "\n".join(caption_lines)
+
+                      print(f"[{idx}/{total_files}] Uploading {file_path.name} to Telegram group...")
+                      msg = await client.send_file(
+                          entity,
+                          file=str(file_path),
+                          caption=caption,
+                          force_document=True,
+                          parse_mode="html",
+                          progress_callback=progress_cb,
+                      )
+                      if first_msg_id is None:
+                          first_msg_id = msg.id
+                      print(f"[{idx}/{total_files}] Uploaded {file_path.name} (message_id={msg.id}).")
+
+                  group_username = getattr(entity, "username", None)
+                  if group_username:
+                      download_url = f"https://t.me/{group_username}/{first_msg_id}"
+                  else:
+                      download_url = f"https://t.me/c/{bare_id}/{first_msg_id}"
+
+                  print(f"Telegram upload complete. Primary download link: {download_url}")
+                  set_output("download_url", download_url)
+              finally:
+                  await client.disconnect()
+
+          if __name__ == "__main__":
+              asyncio.run(main())
+          PYEOF
+
+          rm -f volla-algiz-ubuntu-touch-dualboot.* tg_upload_session.session*
+
+
+  publish-telegram-post:
+    needs: [build-vollaos, build-ubuntu-touch]
+    if: >-
+      always() && (
+        (needs.build-vollaos.result == 'success' && needs.build-vollaos.outputs.new_update == 'true') ||
+        (needs.build-ubuntu-touch.result == 'success' && needs.build-ubuntu-touch.outputs.new_update == 'true')
+      )
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: pip install requests==2.32.3
+
+      - name: Download screenshot image
+        if: needs.build-vollaos.result == 'success' && needs.build-vollaos.outputs.new_update == 'true'
+        run: |
+          curl -L -o screenshot.png "https://z-cdn-media.chatglm.cn/files/40c1865c-a678-4635-8d1a-e825b6a98a9e.png?auth_key=1888329201-ece16c0436304cbeb954220220bc5d02-0-bcddfa18ea7eab497ac6333cc14dd176"
+          if [ ! -f screenshot.png ] || [ ! -s screenshot.png ]; then
+              echo "WARNING: Failed to download screenshot, will send text-only message"
+              echo "HAS_SCREENSHOT=false" >> "$GITHUB_ENV"
+          else
+              echo "HAS_SCREENSHOT=true" >> "$GITHUB_ENV"
+              echo "Screenshot downloaded: $(du -h screenshot.png | cut -f1)"
+          fi
+
+      - name: Post or update Telegram channel message
         env:
-          STATE_KEY: UT
-          STATE_VALUE: ${{ steps.check_ut.outputs.version_date }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          VOLLA_UPDATED: ${{ needs.build-vollaos.result == 'success' && needs.build-vollaos.outputs.new_update == 'true' }}
+          VOLLA_VERSION: ${{ needs.build-vollaos.outputs.version }}
+          VOLLA_VERSION_DATE: ${{ needs.build-vollaos.outputs.version_date }}
+          VOLLA_DATE_FORMATTED: ${{ needs.build-vollaos.outputs.date_formatted }}
+          VOLLA_ANDROID_MAJOR: ${{ needs.build-vollaos.outputs.android_major }}
+          VOLLA_DOWNLOAD_URL: ${{ needs.build-vollaos.outputs.download_url }}
+          UT_UPDATED: ${{ needs.build-ubuntu-touch.result == 'success' && needs.build-ubuntu-touch.outputs.new_update == 'true' }}
+          UT_VERSION: ${{ needs.build-ubuntu-touch.outputs.ut_version }}
+          UT_VERSION_DATE: ${{ needs.build-ubuntu-touch.outputs.version_date }}
+          UT_DATE_FORMATTED: ${{ needs.build-ubuntu-touch.outputs.date_formatted }}
+          UT_DOWNLOAD_URL: ${{ needs.build-ubuntu-touch.outputs.download_url }}
+        run: |
+          set -euo pipefail
+          python3 - << 'PYEOF'
+          import html
+          import json
+          import os
+          import sys
+          from pathlib import Path
+          import requests
+
+          STATE_FILE = Path("last_version.txt")
+          STATE_UPDATES_FILE = Path("/tmp/state_updates.json")
+          GUIDE_FA_URL = "https://github.com/sajjad85gh/zahedan-vollaos-rom-porter/blob/main/README.fa.md"
+
+          def load_state(path: Path):
+              entries = {}
+              if not path.exists():
+                  return entries
+              for raw in path.read_text(encoding="utf-8").splitlines():
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  if ":" in line:
+                      k, v = line.split(":", 1)
+                      entries[k.strip()] = v.strip()
+                  elif "VollaOS" not in entries:
+                      entries["VollaOS"] = line
+              return entries
+
+          def format_ut_label(ut_version: str, ut_date: str) -> str:
+              ver = (ut_version or "").strip()
+              dt = (ut_date or "").strip()
+              if ver.lower() in ("", "unknown"):
+                  base = "Ubuntu Touch"
+              elif "ubuntu touch" in ver.lower():
+                  base = ver
+              else:
+                  base = f"Ubuntu Touch {ver}"
+              if dt and dt not in base:
+                  return f"{base} ({dt})"
+              return base
+
+          def build_caption(state: dict) -> str:
+              version = html.escape(state.get("VOLLA_VERSION", "unknown"))
+              android_major = html.escape(state.get("VOLLA_ANDROID", "16"))
+              date_formatted = html.escape(state.get("VOLLA_DATE", ""))
+              volla_url = html.escape(state.get("VOLLA_URL", ""), quote=True)
+              ut_url = html.escape(state.get("UT_URL", ""), quote=True)
+              ut_label = html.escape(format_ut_label(state.get("UT_VERSION", ""), state.get("UT_DATE", "")))
+
+              if ut_url:
+                  download_line = (
+                      f'×| Download: <a href="{volla_url}">VollaOS</a> | '
+                      f'<a href="{ut_url}">{ut_label}</a>'
+                  )
+              else:
+                  download_line = f'×| Download: <a href="{volla_url}">VollaOS</a>'
+
+              return (
+                  "#VollaOS #Rom #Port #Unofficial #U #zahedan\n\n"
+                  f"<b><u>VollaOS {version} | Android {android_major}.</u></b>\n"
+                  f"<b>Updated: {date_formatted}</b>\n\n"
+                  "<blockquote>• Stock updater &amp; Multi-Boot removed\n"
+                  "• Linux Mobile Dual-Boot ready (One-tap OS Switcher built-in)\n"
+                  "• Separate Ubuntu Touch Slot B zip included\n"
+                  "• Don’t use adb sideload for updates!</blockquote>\n\n"
+                  f"{download_line}\n"
+                  '×| <a href="https://t.me/dariabond_group/166487">Screenshot</a>\n'
+                  f'×| <a href="https://t.me/dariabond_group/172813">Flashing Guide</a> '
+                  f'<a href="{GUIDE_FA_URL}">آموزش نصب</a>\n\n'
+                  "<b>Bugs:</b>\n"
+                  "<blockquote>• You tell me</blockquote>\n\n"
+                  "<b>Notes:</b>\n"
+                  "<blockquote>• Vanilla build\n"
+                  "• To enable UDFPS while the screen is off, see the #udfps_longpress_screenoff note\n"
+                  "• MicroG included\n"
+                  "• Back up important partitions (see the #important_backups note)\n"
+                  "• Report bugs with proper logs</blockquote>\n\n"
+                  "<blockquote><i>⚠ This ROM is built automatically and may brick your device. Flash at your own risk.</i></blockquote>\n\n"
+                  "By @Itis_sajjad\n\n"
+                  "@dariabond_updates | @dariabond_group"
+              )
+
+          def tg_api(bot_token: str, method: str, data: dict, files=None) -> dict:
+              url = f"https://api.telegram.org/bot{bot_token}/{method}"
+              resp = requests.post(url, data=data, files=files, timeout=60)
+              try:
+                  payload = resp.json()
+              except ValueError:
+                  raise SystemExit(f"FATAL: Telegram {method} returned non-JSON (HTTP {resp.status_code}): {resp.text}")
+              return payload
+
+          def main() -> None:
+              bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              if not bot_token or not chat_id:
+                  raise SystemExit("FATAL: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID secrets must be set.")
+
+              volla_updated = os.environ.get("VOLLA_UPDATED", "false").lower() == "true"
+              ut_updated = os.environ.get("UT_UPDATED", "false").lower() == "true"
+              has_screenshot = os.environ.get("HAS_SCREENSHOT", "false").lower() == "true"
+
+              state = load_state(STATE_FILE)
+              updates = {}
+
+              if volla_updated:
+                  updates["VollaOS"] = os.environ["VOLLA_VERSION_DATE"].strip()
+                  updates["VOLLA_VERSION"] = os.environ["VOLLA_VERSION"].strip()
+                  updates["VOLLA_ANDROID"] = os.environ["VOLLA_ANDROID_MAJOR"].strip()
+                  updates["VOLLA_DATE"] = os.environ["VOLLA_DATE_FORMATTED"].strip()
+                  updates["VOLLA_URL"] = os.environ["VOLLA_DOWNLOAD_URL"].strip()
+
+              if ut_updated:
+                  updates["UT"] = os.environ["UT_VERSION_DATE"].strip()
+                  updates["UT_VERSION"] = os.environ["UT_VERSION"].strip()
+                  updates["UT_DATE"] = os.environ["UT_DATE_FORMATTED"].strip()
+                  updates["UT_URL"] = os.environ["UT_DOWNLOAD_URL"].strip()
+
+              state.update(updates)
+
+              if volla_updated:
+                  caption = build_caption(state)
+                  screenshot_path = Path("screenshot.png")
+                  if has_screenshot and screenshot_path.is_file() and screenshot_path.stat().st_size > 0:
+                      print("Sending new VollaOS photo post to Telegram channel...")
+                      with screenshot_path.open("rb") as photo_file:
+                          result = tg_api(
+                              bot_token,
+                              "sendPhoto",
+                              data={
+                                  "chat_id": chat_id,
+                                  "caption": caption,
+                                  "parse_mode": "HTML",
+                              },
+                              files={"photo": photo_file},
+                          )
+                      post_has_photo = "true"
+                  else:
+                      print("Sending new VollaOS text post to Telegram channel...")
+                      result = tg_api(
+                          bot_token,
+                          "sendMessage",
+                          data={
+                              "chat_id": chat_id,
+                              "text": caption,
+                              "parse_mode": "HTML",
+                              "disable_web_page_preview": "true",
+                          },
+                      )
+                      post_has_photo = "false"
+
+                  if not result.get("ok"):
+                      raise SystemExit(f"FATAL: Failed to send Telegram channel post: {result}")
+
+                  msg_id = str(result["result"]["message_id"])
+                  print(f"Published new Telegram channel post (message_id={msg_id}, has_photo={post_has_photo}).")
+                  updates["TG_POST_ID"] = msg_id
+                  updates["TG_POST_HAS_PHOTO"] = post_has_photo
+
+              elif ut_updated:
+                  tg_post_id = state.get("TG_POST_ID", "").strip()
+                  volla_url = state.get("VOLLA_URL", "").strip()
+                  if not tg_post_id or not volla_url:
+                      print(
+                          "WARNING: No previous VollaOS Telegram channel post is recorded in last_version.txt yet "
+                          "(missing TG_POST_ID or VOLLA_URL). Skipping channel edit; the new Ubuntu Touch link "
+                          "has been saved and will automatically appear in the next VollaOS post."
+                      )
+                  else:
+                      caption = build_caption(state)
+                      post_has_photo = state.get("TG_POST_HAS_PHOTO", "true").lower() == "true"
+
+                      if post_has_photo:
+                          print(f"Editing caption of last VollaOS channel post (message_id={tg_post_id}) with new Ubuntu Touch link...")
+                          result = tg_api(
+                              bot_token,
+                              "editMessageCaption",
+                              data={
+                                  "chat_id": chat_id,
+                                  "message_id": int(tg_post_id),
+                                  "caption": caption,
+                                  "parse_mode": "HTML",
+                              },
+                          )
+                          if not result.get("ok") and "there is no caption" in str(result.get("description", "")).lower():
+                              print("Target message has no photo caption; falling back to editMessageText...")
+                              result = tg_api(
+                                  bot_token,
+                                  "editMessageText",
+                                  data={
+                                      "chat_id": chat_id,
+                                      "message_id": int(tg_post_id),
+                                      "text": caption,
+                                      "parse_mode": "HTML",
+                                      "disable_web_page_preview": "true",
+                                  },
+                              )
+                              if result.get("ok"):
+                                  updates["TG_POST_HAS_PHOTO"] = "false"
+                      else:
+                          print(f"Editing text of last VollaOS channel post (message_id={tg_post_id}) with new Ubuntu Touch link...")
+                          result = tg_api(
+                              bot_token,
+                              "editMessageText",
+                              data={
+                                  "chat_id": chat_id,
+                                  "message_id": int(tg_post_id),
+                                  "text": caption,
+                                  "parse_mode": "HTML",
+                                  "disable_web_page_preview": "true",
+                              },
+                          )
+
+                      if result.get("ok"):
+                          print(f"Updated Telegram channel post (message_id={tg_post_id}) with latest Ubuntu Touch download link.")
+                      elif "message is not modified" in str(result.get("description", "")).lower():
+                          print(f"Telegram channel post (message_id={tg_post_id}) already up to date.")
+                      else:
+                          raise SystemExit(f"FATAL: Failed to edit Telegram channel post {tg_post_id}: {result}")
+
+              STATE_UPDATES_FILE.write_text(json.dumps(updates, ensure_ascii=False, indent=2), encoding="utf-8")
+              print(f"Prepared state updates for last_version.txt: {list(updates.keys())}")
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+
+      - name: Save version and Telegram post state
+        env:
+          VOLLA_UPDATED: ${{ needs.build-vollaos.result == 'success' && needs.build-vollaos.outputs.new_update == 'true' }}
+          VOLLA_VERSION_DATE: ${{ needs.build-vollaos.outputs.version_date }}
+          UT_UPDATED: ${{ needs.build-ubuntu-touch.result == 'success' && needs.build-ubuntu-touch.outputs.new_update == 'true' }}
+          UT_VERSION_DATE: ${{ needs.build-ubuntu-touch.outputs.version_date }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          if [ "${VOLLA_UPDATED}" = "true" ] && [ "${UT_UPDATED}" = "true" ]; then
+            COMMIT_MSG="Update VollaOS (${VOLLA_VERSION_DATE}) and UT (${UT_VERSION_DATE}) state"
+          elif [ "${VOLLA_UPDATED}" = "true" ]; then
+            COMMIT_MSG="Update VollaOS last version to ${VOLLA_VERSION_DATE}"
+          else
+            COMMIT_MSG="Update UT last version to ${UT_VERSION_DATE}"
+          fi
 
           BRANCH="${GITHUB_REF_NAME}"
           for attempt in 1 2 3 4 5; do
@@ -3412,48 +3888,50 @@ jobs:
             git reset --hard "origin/$BRANCH"
 
             python3 - << 'PYEOF'
-          import os
+          import json
+          from pathlib import Path
 
-          state_file = "last_version.txt"
-          key = os.environ["STATE_KEY"]
-          value = os.environ["STATE_VALUE"]
+          state_file = Path("last_version.txt")
+          updates = json.loads(Path("/tmp/state_updates.json").read_text(encoding="utf-8"))
 
           entries = {}
           order = []
-          if os.path.exists(state_file):
-              with open(state_file, "r", encoding="utf-8") as f:
-                  for raw in f:
-                      line = raw.strip()
-                      if not line or line.startswith("#"):
-                          continue
-                      if ":" in line:
-                          k, v = line.split(":", 1)
-                          k, v = k.strip(), v.strip()
-                          if k not in entries:
-                              order.append(k)
-                          entries[k] = v
-                      elif "VollaOS" not in entries:
-                          order.append("VollaOS")
-                          entries["VollaOS"] = line
+          if state_file.exists():
+              for raw in state_file.read_text(encoding="utf-8").splitlines():
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  if ":" in line:
+                      k, v = line.split(":", 1)
+                      k, v = k.strip(), v.strip()
+                      if k not in entries:
+                          order.append(k)
+                      entries[k] = v
+                  elif "VollaOS" not in entries:
+                      order.append("VollaOS")
+                      entries["VollaOS"] = line
 
-          if key not in entries:
-              order.append(key)
-          entries[key] = value
+          for k, v in updates.items():
+              if k not in entries:
+                  order.append(k)
+              entries[k] = v
 
-          with open(state_file, "w", encoding="utf-8", newline="\n") as f:
+          with state_file.open("w", encoding="utf-8", newline="\n") as f:
               for k in order:
                   f.write(f"{k}:{entries[k]}\n")
           PYEOF
 
             git add last_version.txt
             if git diff --cached --quiet; then
-              echo "last_version.txt already up to date (${STATE_KEY}:${STATE_VALUE})."
+              echo "last_version.txt already up to date."
+              rm -f /tmp/state_updates.json
               exit 0
             fi
 
-            git commit -m "Update ${STATE_KEY} last version to ${STATE_VALUE}"
+            git commit -m "${COMMIT_MSG}"
             if git push origin "HEAD:${BRANCH}"; then
-              echo "Saved ${STATE_KEY}:${STATE_VALUE} to last_version.txt."
+              echo "Saved state updates to last_version.txt."
+              rm -f /tmp/state_updates.json
               exit 0
             fi
 

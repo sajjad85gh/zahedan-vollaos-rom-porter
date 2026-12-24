@@ -1,6 +1,6 @@
 # VollaOS (Quintus) for Daria Bond I
 
-**English** | [فارسی](https://www.google.com/search?q=README.fa.md)
+**English** | [فارسی](README.fa.md)
 
 An unofficial, fully automated port of **Volla OS** to the **Daria Bond I** (`zahedan`), with native **Volla Multi-Boot (ABM)** support enabled via the Volla Quintus `lk` bootloader.
 

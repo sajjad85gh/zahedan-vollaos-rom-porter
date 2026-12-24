@@ -1,12 +1,12 @@
-&lt;div dir=&quot;rtl&quot;&gt;
+<div dir="rtl">
 
 # &rlm;VollaOS (Quintus) برای Daria Bond I
 
-**فارسی** | [English](https://www.google.com/search?q=README.md)
+**فارسی** | [English](README.md)
 
 پورت غیررسمی و کاملاً خودکار **Volla OS** برای گوشی **داریا باند ۱** (`zahedan`) همراه با پشتیبانی بومی از **Volla Multi-Boot (ABM)** از طریق بوت‌لودر `lk` وولا کوینتوس.
 
-&lt;/div&gt;
+</div>
 
 > [!WARNING]
 > این رام به‌صورت خودکار ساخته می‌شود و **غیررسمی** است؛ احتمال بریک شدن دستگاه وجود دارد. فلش کردن کاملاً بر عهده‌ی خودتان است و حتماً پیش از شروع از پارتیشن‌های حیاتی گوشی بکاپ بگیرید:
@@ -20,7 +20,7 @@
 > [!CAUTION]
 > **به هیچ وجه بوت‌لودر را دوباره قفل (`relock`) نکنید** و هرگز `preloader` وولا کوینتوس را فلش نزنید. Secure Boot سخت‌افزاری (`hw sbc`) روی داریا باند فعال است و قفل کردن بوت‌لودر با `lk` وولا یا فلش `preloader` ناسازگار باعث بریک شدن گوشی می‌شود.
 
-&lt;div dir=&quot;rtl&quot;&gt;
+<div dir="rtl">
 
 ## پیش‌نیازها
 
@@ -55,7 +55,7 @@
 1. ابزار `fastboot` را نصب کنید:
    - دبیان / اوبونتو: `sudo apt install fastboot`
    - آرچ لینوکس: `sudo pacman -S android-tools`
-   - یا پوشه‌ی [platform-tools](https://www.google.com/search?q=https%3A%2F%2Fdeveloper.android.com%2Ftools%2Freleases%2Fplatform-tools) گوگل را با نام `platform-tools/` کنار اسکریپت قرار دهید.
+   - یا پوشه‌ی [platform-tools](https://developer.android.com/tools/releases/platform-tools) گوگل را با نام `platform-tools/` کنار اسکریپت قرار دهید.
 2. داخل پوشه‌ی استخراج‌شده ترمینال باز کنید و دستور زیر را اجرا کنید:
    ```bash
    bash flash_all.sh
@@ -73,4 +73,4 @@
 
 قابلیت بومی **Volla Multi-Boot (ABM)** از طریق بوت‌لودر `lk` وولا کوینتوس (`DroidBoot`) به‌طور پیش‌فرض فعال است. می‌توانید سیستم‌عامل‌های دوم (مانند Ubuntu Touch) را بدون نیاز به پارتیشن‌بندی دستی GPT، مستقیماً از طریق بخش **Multi-Boot / Boot Manager** داخل خود VollaOS نصب و مدیریت کنید.
 
-&lt;/div&gt;
+</div>
